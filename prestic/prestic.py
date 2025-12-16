@@ -212,9 +212,20 @@ class Profile:
             if self["password-file"]:
                 args.append(f"--password-file={shlex.quote(self['password-file'])}")
             command_string = shlex.join(args)
-            exit_code = os.system(command_string)
+
+            # Create log file for the task
+            log_dir = PROG_HOME / "logs"
+            log_dir.mkdir(parents=True, exist_ok=True)
+            log_file = log_dir / f"{datetime.now().strftime('%Y.%m.%d_%H.%M.%S')}-{self['name']}.log"
+
+            with log_file.open("w", encoding="utf-8", errors="replace") as log_fd:
+                log_fd.write(f"Running command: {command_string}\n")
+                exit_code = os.system(f"{command_string} >> {shlex.quote(str(log_file))} 2>&1")
+                log_fd.write(f"\nRestic command exited with code: {exit_code}\n")
+
             if exit_code != 0:
-                logging.error(f"Restic command failed with exit code {exit_code}")
+                logging.error(f"Restic command failed with exit code {exit_code}. See log: {log_file}")
+
             # Return a mock object with a pid, stdout, and wait attributes to prevent AttributeError
             return type(
                 "MockPopen",
@@ -223,7 +234,7 @@ class Profile:
                     "pid": 0,
                     "args": args,
                     "stdout": iter(()),  # Empty iterator to simulate no output
-                    "wait": lambda timeout=None: 0  # Simulate a successful wait call with optional timeout
+                    "wait": lambda timeout=None: exit_code  # Simulate a wait call with the actual exit code
                 },
             )()
 
@@ -232,7 +243,6 @@ class Profile:
 
         logging.info(f"running: {' '.join(shlex.quote(s) for s in args)}\n")
         return Popen(**p_args)
-
 
 class BaseHandler:
     def __init__(self, config_file=None):
@@ -488,11 +498,11 @@ class ServiceHandler(BaseHandler):
         Thread(target=self.proc_scheduler, name="scheduler").start()
         Thread(target=self.proc_webui, name="webui").start()
 
-        try:
+        try: 
             icon = Image.open(PROG_ICON_PATH).convert("RGBA")
             self.icons = {
                 "norm": icon,
-                "busy": Image.alpha_composite(Image.new("RGBA", icon.size, (0, 0, 0, 255)), icon),
+                "busy": Image.alpha_composite(Image.new("RGBA", icon.size, (0, 128, 0, 255)), icon),
                 "fail": Image.alpha_composite(Image.new("RGBA", icon.size, (255, 0, 0, 255)), icon),
             }
 
