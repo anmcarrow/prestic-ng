@@ -12,7 +12,7 @@ operating systems supported by restic but GUI and keyring functionality may vary
 # Installation
 
 Python 3.10+ and [pip](https://pip.pypa.io/en/stable/installing/) are required. Then:
-- `pip install http://github.com/ducalex/prestic/tarball/master#egg=prestic`
+- `pip install http://github.com/anmcarrow/prestic-ng/tarball/master#egg=prestic`
 
 _Note: On Ubuntu you need to [add ~/.local/bin to your path](https://bugs.launchpad.net/ubuntu/+source/bash/+bug/1588562)
  if needed and run `sudo apt install gir1.2-appindicator3-0.1` for the gui to work._
