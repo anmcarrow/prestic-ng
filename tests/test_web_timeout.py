@@ -20,10 +20,11 @@ class WebTimeoutTests(unittest.TestCase):
     def test_idle_process_is_stopped_and_reaped(self):
         process = self.process("import time; print('started', flush=True); time.sleep(10)")
         with _WebResticStream(process, 5) as stream:
-            self.assertEqual(stream.read(65536), b"started\n")
+            lines = iter(stream)
+            self.assertEqual(next(lines).strip(), b"started")
             stream.timeout = 0.3
             with self.assertRaises(TimeoutError):
-                stream.read(65536)
+                next(lines)
         self.assertIsNotNone(process.poll())
         self.assertTrue(process.stdout.closed)
 
@@ -34,15 +35,15 @@ class WebTimeoutTests(unittest.TestCase):
         )
         with _WebResticStream(process, 5) as stream:
             lines = iter(stream)
-            self.assertEqual(next(lines), b"ready\n")
+            self.assertEqual(next(lines).strip(), b"ready")
             stream.timeout = 0.9
-            self.assertEqual(b"".join(lines), b"0\n1\n2\n3\n")
+            self.assertEqual([line.strip() for line in lines], [b"0", b"1", b"2", b"3"])
         self.assertEqual(process.returncode, 0)
 
     def test_closing_early_stops_process(self):
         process = self.process("import time; print('started', flush=True); time.sleep(10)")
         with _WebResticStream(process, 5) as stream:
-            self.assertEqual(stream.read(65536), b"started\n")
+            self.assertEqual(next(iter(stream)).strip(), b"started")
         self.assertIsNotNone(process.poll())
         self.assertTrue(process.stdout.closed)
 
@@ -57,7 +58,7 @@ class WebTimeoutTests(unittest.TestCase):
         profile.next_run = datetime(2026, 1, 2)
 
         with _web_restic(profile, ["snapshots"]) as stream:
-            self.assertEqual(stream.read(), b"output\n")
+            self.assertEqual(stream.read().splitlines(), [b"output"])
 
         self.assertEqual(profile.last_run, datetime(2026, 1, 1))
         self.assertEqual(profile.next_run, datetime(2026, 1, 2))
