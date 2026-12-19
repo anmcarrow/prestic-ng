@@ -70,6 +70,11 @@ Task logs retain complete Restic output, which may contain secrets. Protect log
 files and their backups accordingly. If a private log cannot be opened, Restic
 output is not redirected to the console or desktop notifications.
 
+For development, `uv.lock` fixes the dependency graph used by CI. Run
+`uv sync --locked` followed by `uv run --locked python -B -m unittest discover
+-s tests -q`. Update the lock with `uv lock --upgrade` and review dependency
+changes. Normal pip installations still resolve the ranges in `pyproject.toml`.
+
 ## Keyring
 The keyring allows you to let your operating system store repository passwords encrypted in your
 user profile. This is the best password method if it is available to you.
