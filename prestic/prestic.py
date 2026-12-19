@@ -208,26 +208,6 @@ class Profile:
             if stdout is not None or stderr is not None:
                 p_args["creationflags"] |= 0x08000000  # CREATE_NO_WINDOW
 
-        elif sys.platform == "darwin":
-            # On macOS, use os.system to execute the restic command with --password-file
-            if self["password-file"]:
-                args.append(f"--password-file={shlex.quote(self['password-file'])}")
-            command_string = shlex.join(args)
-            exit_code = os.system(command_string)
-            if exit_code != 0:
-                logging.error(f"Restic command failed with exit code {exit_code}")
-            # Return a mock object with a pid, stdout, and wait attributes to prevent AttributeError
-            return type(
-                "MockPopen",
-                (object,),
-                {
-                    "pid": 0,
-                    "args": args,
-                    "stdout": iter(()),  # Empty iterator to simulate no output
-                    "wait": lambda timeout=None: 0  # Simulate a successful wait call with optional timeout
-                },
-            )()
-
         self.last_run = datetime.now()
         self.next_run = None  # Disable scheduling while running
 
