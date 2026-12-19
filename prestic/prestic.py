@@ -490,7 +490,7 @@ class ServiceHandler(BaseHandler):
                 self.gui.update_menu()
 
             proc = task.run(cmd_args, stdout=PIPE, stderr=STDOUT)
-            output = []
+            last_line = None
 
             self.save_state(task.name, {"pid": proc.pid})
 
@@ -500,7 +500,7 @@ class ServiceHandler(BaseHandler):
                 line = line.decode("utf-8", errors="replace") if isinstance(line, bytes) else line
                 if not log_filter or not log_filter.match(line):
                     task_log(line.strip())
-                    output.append(line.strip())
+                    last_line = line.strip()
 
             ret = proc.wait()
 
@@ -511,16 +511,16 @@ class ServiceHandler(BaseHandler):
                 self.gui.icon = Image.open(PROG_ICON_PATH).convert("RGBA")
                 self.gui.update_menu()
 
-            return output, ret
+            return last_line, ret
 
-        output, ret = try_run()
+        last_line, ret = try_run()
 
         # This naive method could be a problem, we should check the lock time ourselves
         # see https://github.com/restic/restic/pull/2391
-        if ret == 1 and output and "remove stale locks" in output[-1]:
+        if ret == 1 and last_line and "remove stale locks" in last_line:
             logging.warning("task failed because of a stale lock. attempting unlock...")
             if try_run(["unlock"])[1] == 0:
-                output, ret = try_run()
+                last_line, ret = try_run()
 
         task.set_last_run()
         if log_fd:
