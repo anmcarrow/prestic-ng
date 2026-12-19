@@ -18,8 +18,9 @@ class WebTimeoutTests(unittest.TestCase):
 
     def test_idle_process_is_stopped_and_reaped(self):
         process = self.process("import time; print('started', flush=True); time.sleep(10)")
-        with _WebResticStream(process, 0.3) as stream:
+        with _WebResticStream(process, 5) as stream:
             self.assertEqual(stream.read(65536), b"started\n")
+            stream.timeout = 0.3
             with self.assertRaises(TimeoutError):
                 stream.read(65536)
         self.assertIsNotNone(process.poll())
@@ -27,10 +28,14 @@ class WebTimeoutTests(unittest.TestCase):
 
     def test_periodic_output_can_exceed_total_timeout(self):
         process = self.process(
-            "import time\nfor i in range(4):\n print(i, flush=True)\n time.sleep(0.2)"
+            "import time\nprint('ready', flush=True)\n"
+            "for i in range(4):\n time.sleep(0.3)\n print(i, flush=True)"
         )
-        with _WebResticStream(process, 0.6) as stream:
-            self.assertEqual(stream.read(), b"0\n1\n2\n3\n")
+        with _WebResticStream(process, 5) as stream:
+            lines = iter(stream)
+            self.assertEqual(next(lines), b"ready\n")
+            stream.timeout = 0.9
+            self.assertEqual(b"".join(lines), b"0\n1\n2\n3\n")
         self.assertEqual(process.returncode, 0)
 
     def test_closing_early_stops_process(self):
