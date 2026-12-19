@@ -61,7 +61,7 @@ class WebHtmlTests(unittest.TestCase):
     def test_file_name_and_type_are_escaped_and_encoded_in_links(self):
         profile = FakeProfile("profile")
         self.handler.profiles["profile"] = profile
-        self.handler.snapshots_cache["abcdef12"] = {
+        self.handler.snapshots_cache[(profile, "abcdef12")] = {
             "": [["<file' name>", "file' onclick='marker", 1, "2026-01-01T00:00:00"]]
         }
 

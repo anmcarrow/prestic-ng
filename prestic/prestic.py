@@ -773,23 +773,35 @@ class WebRequestHandler(BaseHTTPRequestHandler):
 
         path = str(PurePosixPath(browse_path or "/")).strip("/")
 
-        if snapshot_id not in self.snapshots_cache:
-            self.snapshots_cache[snapshot_id] = files = {}
-            for line in profile.run(["ls", "--json", snapshot_id], stdout=PIPE).stdout:
-                f = json.loads(line)
-                if f and f["struct_type"] == "node":
-                    parent_path = str(PurePosixPath(f["path"]).parent).strip("/")
-                    node_path = str(PurePosixPath(f["path"])).strip("/")
-                    if f["type"] == "dir" and node_path not in files:
-                        files[node_path] = []
-                    if parent_path not in files:
-                        files[parent_path] = []
-                    files[parent_path].append([f["name"], f["type"], f["size"] if "size" in f else "", f["mtime"]])
+        cache_key = (profile, snapshot_id)
+        if cache_key not in self.snapshots_cache:
+            files = {}
+            proc = profile.run(["ls", "--json", snapshot_id], stdout=PIPE)
+            try:
+                for line in proc.stdout:
+                    f = json.loads(line)
+                    if f and f["struct_type"] == "node":
+                        parent_path = str(PurePosixPath(f["path"]).parent).strip("/")
+                        node_path = str(PurePosixPath(f["path"])).strip("/")
+                        if f["type"] == "dir" and node_path not in files:
+                            files[node_path] = []
+                        if parent_path not in files:
+                            files[parent_path] = []
+                        files[parent_path].append([f["name"], f["type"], f["size"] if "size" in f else "", f["mtime"]])
+                if proc.wait() != 0:
+                    return (502, "Unable to list snapshot")
+            except BaseException:
+                proc.kill()
+                proc.wait()
+                raise
+            finally:
+                proc.stdout.close()
+            self.snapshots_cache[cache_key] = files
 
-        if path not in self.snapshots_cache[snapshot_id]:
+        if path not in self.snapshots_cache[cache_key]:
             return (404, "Path not found")
 
-        files = sorted(self.snapshots_cache[snapshot_id][path], key=lambda x: x[1])
+        files = sorted(self.snapshots_cache[cache_key][path], key=lambda x: x[1])
         table = []
         profile_path = _web_component(profile.name)
         snapshot_path = _web_component(snapshot_id)
