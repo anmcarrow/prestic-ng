@@ -44,6 +44,7 @@ class WebCacheTests(unittest.TestCase):
         self.assertNotIn("first-file", content)
         first.run.assert_called_once()
         second.run.assert_called_once()
+        self.assertEqual(list(self.handler.snapshots_cache), [(second, "abcdef12")])
 
     def test_failed_listing_is_not_cached(self):
         profile, process = self.profile("test", node("partial"), status=1)

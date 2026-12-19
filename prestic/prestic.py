@@ -775,6 +775,7 @@ class WebRequestHandler(BaseHTTPRequestHandler):
 
         cache_key = (profile, snapshot_id)
         if cache_key not in self.snapshots_cache:
+            self.snapshots_cache.clear()
             files = {}
             proc = profile.run(["ls", "--json", snapshot_id], stdout=PIPE)
             try:
