@@ -701,7 +701,16 @@ class WebRequestHandler(BaseHTTPRequestHandler):
         if not (profile := self.profiles.get(profile_name)):
             return (404, "Profile not found")
         proc = profile.run(["dump", snapshot_id, browse_path], stdout=PIPE, text_output=False)
-        return (200, proc.stdout, mimetypes.guess_type(browse_path))
+        content_type, _encoding = mimetypes.guess_type(browse_path)
+        return (
+            200,
+            proc.stdout,
+            content_type or "application/octet-stream",
+            {
+                "Content-Disposition": "attachment",
+                "Content-Security-Policy": "default-src 'none'; sandbox",
+            },
+        )
 
     def route_browse(self, profile_name, snapshot_id, browse_path=None):
         if not (profile := self.profiles.get(profile_name)):
@@ -742,9 +751,12 @@ class WebRequestHandler(BaseHTTPRequestHandler):
 
         return (200, self.gen_table(table, ["Name", "Size", "Date modified", "Download"]))
 
-    def respond(self, code, content, content_type="text/html; charset=utf-8"):
+    def respond(self, code, content, content_type="text/html; charset=utf-8", headers=None):
         self.send_response(code)
         self.send_header("Content-type", content_type)
+        self.send_header("X-Content-Type-Options", "nosniff")
+        for name, value in (headers or {}).items():
+            self.send_header(name, value)
         self.end_headers()
         if type(content) is str:
             segments = []
