@@ -61,6 +61,10 @@ target file permissions are restricted. Hard-linked status and log files are
 rejected on POSIX. Protect separately configured password and config files;
 on Windows, access depends on ACLs.
 
+Task logs retain complete Restic output, which may contain secrets. Protect log
+files and their backups accordingly. If a private log cannot be opened, Restic
+output is not redirected to the console or desktop notifications.
+
 ## Keyring
 The keyring allows you to let your operating system store repository passwords encrypted in your
 user profile. This is the best password method if it is available to you.

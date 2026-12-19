@@ -213,7 +213,7 @@ class Profile:
         self.last_run = datetime.now()
         self.next_run = None  # Disable scheduling while running
 
-        logging.info(f"running: {' '.join(shlex.quote(s) for s in args)}\n")
+        logging.info("running Restic")
         return Popen(**p_args)
 
 
@@ -462,7 +462,8 @@ class ServiceHandler(BaseHandler):
             log_file = Path(PROG_HOME, "logs", f"{time.strftime('%Y.%m.%d_%H.%M')}-{safe_name}.txt")
             _ensure_private_directory(log_file.parent)
             log_fd = _open_private_text(log_file, encoding="utf-8", errors="replace")
-        except:
+        except (OSError, ValueError):
+            logging.warning("Could not open private task log; Restic output will not be recorded")
             log_file = Path("-")
             log_fd = None
 
@@ -479,8 +480,6 @@ class ServiceHandler(BaseHandler):
         def task_log(line):
             if log_fd:
                 log_fd.write(line + "\n")
-            else:
-                logging.info(line)
 
         def try_run(cmd_args=[]):
             # Change tray icon to running icon
@@ -493,9 +492,7 @@ class ServiceHandler(BaseHandler):
 
             self.save_state(task.name, {"pid": proc.pid})
 
-            task_log(f"Repository: {task.repository}")
-            task_log(f"Command line: {' '.join(shlex.quote(s) for s in proc.args)}")
-            task_log(f"Restic output:\n ")
+            task_log("Restic output:\n ")
 
             for line in proc.stdout:
                 line = line.decode("utf-8", errors="replace") if isinstance(line, bytes) else line
@@ -542,7 +539,10 @@ class ServiceHandler(BaseHandler):
         if task["notifications"] and ret == 0:
             self.notify(status_txt)
         if task["notifications"] and ret != 0:
-            self.notify(("\n".join(output[-4:]))[-220:].strip(), status_txt)
+            self.notify(
+                "See the private task log for details." if log_fd else "Private task log unavailable.",
+                status_txt,
+            )
 
     def run(self, profile, args=[]):
         self.webui_listen = ("127.0.0.1", 8711)  # 0
