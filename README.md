@@ -16,7 +16,7 @@ You should [install Restic CLI](https://restic.readthedocs.io/en/stable/020_inst
 For this task you usually can use your package manager (apt, yum, pacman, brew, etc.) 
 
 ## Pip-package deploying
-1. Install Python 3.10+ and [pip](https://pip.pypa.io/en/stable/installing/). 
+1. Install Python 3.12+ and [pip](https://pip.pypa.io/en/stable/installing/).
 2. Execute `pip install http://github.com/anmcarrow/prestic-ng/tarball/master#egg=prestic` in terminal.
 
 _Note: On Ubuntu you need to [add ~/.local/bin to your path](https://bugs.launchpad.net/ubuntu/+source/bash/+bug/1588562)
