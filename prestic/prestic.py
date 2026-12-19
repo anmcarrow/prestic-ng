@@ -341,7 +341,18 @@ class ServiceHandler(BaseHandler):
                 return
 
             cutoff_date = datetime.now() - timedelta(days=int(prune_days))
-            for log_file in log_dir.glob(f"*-{task.name}.txt"):
+            names = {urllib.parse.quote(task.name, safe="")}
+            if not any(char in task.name for char in "/\\%"):
+                names.add(task.name)
+            patterns = [
+                re.compile(r"^\d{4}\.\d{2}\.\d{2}_\d{2}\.\d{2}-" + re.escape(name) + r"\.txt$")
+                for name in names
+            ]
+            for log_file in log_dir.iterdir():
+                if log_file.is_symlink() or not log_file.is_file():
+                    continue
+                if not any(pattern.fullmatch(log_file.name) for pattern in patterns):
+                    continue
                 if log_file.stat().st_mtime < cutoff_date.timestamp():
                     logging.info(f"Deleting old log file: {log_file}")
                     log_file.unlink()
@@ -404,7 +415,8 @@ class ServiceHandler(BaseHandler):
 
     def run_task(self, task):
         try:
-            log_file = Path(PROG_HOME, "logs", f"{time.strftime('%Y.%m.%d_%H.%M')}-{task.name}.txt")
+            safe_name = urllib.parse.quote(task.name, safe="")
+            log_file = Path(PROG_HOME, "logs", f"{time.strftime('%Y.%m.%d_%H.%M')}-{safe_name}.txt")
             log_file.parent.mkdir(parents=True, exist_ok=True)
             log_fd = log_file.open("w", encoding="utf-8", errors="replace")
         except:
