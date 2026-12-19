@@ -8,6 +8,7 @@ import sys
 import time
 import mimetypes
 import json
+import html
 import urllib.parse
 import re
 from argparse import ArgumentParser
@@ -606,6 +607,26 @@ class CommandHandler(BaseHandler):
         exit(-1)
 
 
+class _HtmlFragment(str):
+    pass
+
+
+def _web_link(href, label, css_class=None):
+    class_attr = f" class='{html.escape(str(css_class), quote=True)}'" if css_class else ""
+    return _HtmlFragment(
+        f"<a{class_attr} href='{html.escape(str(href), quote=True)}'>"
+        f"{html.escape(str(label), quote=True)}</a>"
+    )
+
+
+def _web_component(value):
+    return urllib.parse.quote(str(value), safe="")
+
+
+def _web_cell(value):
+    return str(value) if isinstance(value, _HtmlFragment) else html.escape(str(value), quote=True)
+
+
 class WebRequestHandler(BaseHTTPRequestHandler):
     """Handler"""
 
@@ -635,10 +656,10 @@ class WebRequestHandler(BaseHTTPRequestHandler):
     def gen_table(self, rows, header=None):
         content = "<table>"
         if header:
-            content += "<thead><tr><th>" + ("</th><th>".join(header)) + "</th></tr></thead>"
+            content += "<thead><tr><th>" + ("</th><th>".join(_web_cell(cell) for cell in header)) + "</th></tr></thead>"
         content += "<tbody>"
         for row in rows:
-            content += "<tr><td>" + ("</td><td>".join(row)) + "</td></tr>"
+            content += "<tr><td>" + ("</td><td>".join(_web_cell(cell) for cell in row)) + "</td></tr>"
         content += "</tbody></table>"
         return content
 
@@ -647,7 +668,7 @@ class WebRequestHandler(BaseHTTPRequestHandler):
         repos = []
         for p in self.profiles.values():
             if p["repository"] and p["repository"] not in repos:
-                table.append([p["name"], p["description"], p["repository"], f"<a href='/{p['name']}'>snapshots</a>"])
+                table.append([p["name"], p["description"], p["repository"], _web_link(f"/{_web_component(p['name'])}", "snapshots")])
                 repos.append(p["repository"])
         header = f"<h3>Service status: Idle</h3>"
         return (200, header + self.gen_table(table, ["Name", "Description", "Repository", "Actions"]))
@@ -660,7 +681,11 @@ class WebRequestHandler(BaseHTTPRequestHandler):
         prev_id = None
         table = []
         for s in sorted(snapshots, key=lambda x: x["time"]):
-            links = f"<a href='/{profile.name}/browse/{s['short_id']}/'>browse</a> | <a href='/{profile.name}/diff/{prev_id}..{s['short_id']}'>diff</a>"
+            profile_path = _web_component(profile.name)
+            snapshot_path = _web_component(s["short_id"])
+            browse = _web_link(f"/{profile_path}/browse/{snapshot_path}/", "browse")
+            diff = _web_link(f"/{profile_path}/diff/{_web_component(prev_id)}..{snapshot_path}", "diff")
+            links = _HtmlFragment(f"{browse} | {diff}")
             table.append([s["short_id"], format_date(s["time"]), str(s["hostname"]), str(s["tags"]), str(s["paths"]), links])
             prev_id = s["short_id"]
         table.reverse()
@@ -702,14 +727,18 @@ class WebRequestHandler(BaseHTTPRequestHandler):
 
         files = sorted(self.snapshots_cache[snapshot_id][path], key=lambda x: x[1])
         table = []
+        profile_path = _web_component(profile.name)
+        snapshot_path = _web_component(snapshot_id)
+        encoded_path = urllib.parse.quote(path, safe="/")
 
-        if len(browse_path) > 0:
-            table.append([f"<a class='dir' href='/{profile.name}/browse/{snapshot_id}/{path}/..'>..</a>", "", "", ""])
+        if browse_path:
+            table.append([_web_link(f"/{profile_path}/browse/{snapshot_path}/{encoded_path}/..", "..", "dir"), "", "", ""])
 
         for name, type, size, mtime in files:
-            dl_url = f"/{profile.name}/download/{snapshot_id}/{path}/{name}"
-            nav_url = f"/{profile.name}/browse/{snapshot_id}/{path}/{name}" if type == 'dir' else dl_url
-            table.append([f"<a class='{type}' href='{nav_url}'>{name}</a>", str(size), format_date(mtime), f"<a href='{dl_url}'>Download</a>"])
+            encoded_name = _web_component(name)
+            dl_url = f"/{profile_path}/download/{snapshot_path}/{encoded_path}/{encoded_name}"
+            nav_url = f"/{profile_path}/browse/{snapshot_path}/{encoded_path}/{encoded_name}" if type == 'dir' else dl_url
+            table.append([_web_link(nav_url, name, type), str(size), format_date(mtime), _web_link(dl_url, "Download")])
 
         return (200, self.gen_table(table, ["Name", "Size", "Date modified", "Download"]))
 
@@ -722,9 +751,9 @@ class WebRequestHandler(BaseHTTPRequestHandler):
             path = urllib.parse.unquote(self.path.split("?")[0])
             path = PurePosixPath(path)
             while str(path) != "/":
-                segments.append(f"<a href='{path}'>{path.name}</a>")
+                segments.append(_web_link(urllib.parse.quote(str(path), safe="/"), path.name))
                 path = path.parent
-            segments.append("<a href='/'>Home</a>")
+            segments.append(_web_link("/", "Home"))
             content = f"<h2>{' / '.join(reversed(segments))}</h2>" + content
             self.wfile.write((self.template % content).encode("utf-8"))
         elif type(content) is bytes:
