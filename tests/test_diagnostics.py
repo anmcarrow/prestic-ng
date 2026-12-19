@@ -1,10 +1,11 @@
+import io
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from prestic.prestic import Profile, ServiceHandler
+from prestic.prestic import BaseHandler, Profile, ServiceHandler
 
 
 class DiagnosticTask:
@@ -65,3 +66,17 @@ class DiagnosticsTests(unittest.TestCase):
             self.assertNotIn("raw-restic-output", text)
             self.assertNotIn("argument-secret", text)
             self.assertNotIn("repo-secret", text)
+
+    def test_profile_list_does_not_print_repository_or_command(self):
+        handler = BaseHandler.__new__(BaseHandler)
+        handler.profiles = {
+            "test": Profile("test", {
+                "repository": "https://reader:repo-secret@example.test/data",
+                "command": ["backup", "--option=argument-secret"],
+            })
+        }
+        with patch("sys.stdout", new_callable=io.StringIO) as output:
+            handler.dump_profiles()
+        self.assertIn("test", output.getvalue())
+        self.assertNotIn("repo-secret", output.getvalue())
+        self.assertNotIn("argument-secret", output.getvalue())

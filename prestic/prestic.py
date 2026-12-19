@@ -338,7 +338,7 @@ class BaseHandler:
         print(f"\nAvailable profiles:")
         for name, profile in self.profiles.items():
             if profile.repository:
-                print(f"    > {name} ({profile.description}) [{profile.repository}] {' '.join(profile.command)}")
+                print(f"    > {name} ({profile.description})")
 
     def run(self, profile=None, args=[]):
         logging.info(f"running {args} on {profile}!")
