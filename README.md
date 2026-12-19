@@ -53,6 +53,14 @@ The local web interface accepts requests for `localhost` and `127.0.0.1`.
 It does not require authentication: other users and processes on the same
 machine can access it. Do not expose it through a network proxy.
 
+On POSIX, PRestic restricts its data and log directories to `0700` and its
+status and log files to `0600`. Existing symlinks remain supported: permissions
+of a linked directory itself are not changed, so protect its target and parent
+directories. Linked status or log files are written through the link and their
+target file permissions are restricted. Hard-linked status and log files are
+rejected on POSIX. Protect separately configured password and config files;
+on Windows, access depends on ACLs.
+
 ## Keyring
 The keyring allows you to let your operating system store repository passwords encrypted in your
 user profile. This is the best password method if it is available to you.

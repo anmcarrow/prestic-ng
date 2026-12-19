@@ -5,6 +5,7 @@ import logging
 import os
 import shlex
 import sys
+import stat
 import time
 import mimetypes
 import json
@@ -216,10 +217,52 @@ class Profile:
         return Popen(**p_args)
 
 
+def _ensure_private_directory(path):
+    path = Path(path)
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if os.name != "posix":
+        return
+    if path.is_symlink():
+        logging.warning("Permissions of linked directory %s are unchanged", path)
+        return
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags)
+    try:
+        if not stat.S_ISDIR(os.fstat(fd).st_mode):
+            raise OSError("Private directory is not a directory")
+        os.fchmod(fd, 0o700)
+    finally:
+        os.close(fd)
+
+
+def _open_private_text(path, *, encoding=None, errors=None):
+    path = Path(path)
+    if path.is_symlink():
+        path = path.resolve()
+    flags = os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+    flags |= getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(path, flags, 0o600)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise OSError("Private file is not a regular file")
+        if os.name == "posix":
+            if info.st_nlink != 1:
+                raise OSError("Private file has multiple hard links")
+            os.fchmod(fd, 0o600)
+        os.ftruncate(fd, 0)
+        return os.fdopen(fd, "w", encoding=encoding, errors=errors)
+    except BaseException:
+        os.close(fd)
+        raise
+
+
 class BaseHandler:
     def __init__(self, config_file=None):
-        self.config_file = config_file or Path(PROG_HOME, "config.ini")
-        self.config_file.parent.mkdir(exist_ok=True)
+        self.config_file = Path(config_file) if config_file else Path(PROG_HOME, "config.ini")
+        _ensure_private_directory(PROG_HOME)
+        if self.config_file.parent != Path(PROG_HOME):
+            self.config_file.parent.mkdir(exist_ok=True)
         self.running = False
         self.load_config()
 
@@ -286,7 +329,7 @@ class BaseHandler:
             self.state.add_section(section)
         self.state[section].update({k: str(v) for k, v in values.items()})
         if write:
-            with Path(PROG_HOME, "status.ini").open("w") as fp:
+            with _open_private_text(Path(PROG_HOME, "status.ini")) as fp:
                 self.state.write(fp)
 
     def dump_profiles(self):
@@ -417,8 +460,8 @@ class ServiceHandler(BaseHandler):
         try:
             safe_name = urllib.parse.quote(task.name, safe="")
             log_file = Path(PROG_HOME, "logs", f"{time.strftime('%Y.%m.%d_%H.%M')}-{safe_name}.txt")
-            log_file.parent.mkdir(parents=True, exist_ok=True)
-            log_fd = log_file.open("w", encoding="utf-8", errors="replace")
+            _ensure_private_directory(log_file.parent)
+            log_fd = _open_private_text(log_file, encoding="utf-8", errors="replace")
         except:
             log_file = Path("-")
             log_fd = None
