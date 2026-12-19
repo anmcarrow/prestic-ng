@@ -480,8 +480,17 @@ class ServiceHandler(BaseHandler):
             self.notify(f"Running task {task.name}")
 
         def task_log(line):
+            nonlocal log_fd
             if log_fd:
-                log_fd.write(line + "\n")
+                try:
+                    log_fd.write(line + "\n")
+                except OSError:
+                    logging.warning("Could not write private task log; remaining Restic output will not be recorded")
+                    try:
+                        log_fd.close()
+                    except OSError:
+                        pass
+                    log_fd = None
 
         def try_run(cmd_args=[]):
             # Change tray icon to running icon
@@ -524,7 +533,11 @@ class ServiceHandler(BaseHandler):
 
         task.set_last_run()
         if log_fd:
-            log_fd.close()
+            try:
+                log_fd.close()
+            except OSError:
+                logging.warning("Could not finish private task log")
+                log_fd = None
 
         if ret == 0:
             status_txt = f"task {task.name} finished successfully."

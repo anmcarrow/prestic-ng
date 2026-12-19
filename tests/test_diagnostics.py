@@ -80,3 +80,33 @@ class DiagnosticsTests(unittest.TestCase):
         self.assertIn("test", output.getvalue())
         self.assertNotIn("repo-secret", output.getvalue())
         self.assertNotIn("argument-secret", output.getvalue())
+
+    def test_log_write_failure_does_not_abort_or_expose_restic_output(self):
+        log = Mock()
+        log.write.side_effect = OSError("disk full")
+        handler = self.handler()
+        with tempfile.TemporaryDirectory() as temporary, patch(
+            "prestic.prestic.PROG_HOME", Path(temporary)
+        ), patch("prestic.prestic._open_private_text", return_value=log), self.assertLogs(
+            level="WARNING"
+        ) as logs:
+            handler.run_task(DiagnosticTask())
+
+        log.close.assert_called_once()
+        self.assertEqual(handler.save_state.call_args.args[1]["exit_code"], 1)
+        self.assertNotIn("raw-restic-output", "\n".join(logs.output))
+        self.assertIn("Private task log unavailable", str(handler.notify.call_args_list))
+
+    def test_log_close_failure_does_not_abort_task(self):
+        log = Mock()
+        log.close.side_effect = OSError("disk full")
+        handler = self.handler()
+        with tempfile.TemporaryDirectory() as temporary, patch(
+            "prestic.prestic.PROG_HOME", Path(temporary)
+        ), patch("prestic.prestic._open_private_text", return_value=log), self.assertLogs(
+            level="WARNING"
+        ):
+            handler.run_task(DiagnosticTask())
+
+        self.assertEqual(handler.save_state.call_args.args[1]["exit_code"], 1)
+        self.assertIn("Private task log unavailable", str(handler.notify.call_args_list))
