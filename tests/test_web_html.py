@@ -79,6 +79,16 @@ class WebHtmlTests(unittest.TestCase):
         self.assertIn("%3Cfile%27%20name%3E", content)
         self.assertNotIn(" onclick='marker", content)
 
+    def test_snapshot_without_tags_is_displayed(self):
+        profile = FakeProfile("profile", [{
+            "short_id": "abcdef12",
+            "time": "2026-01-01T00:00:00",
+            "hostname": "host",
+            "paths": ["/data"],
+        }])
+        self.handler.profiles["profile"] = profile
+        self.assertEqual(self.handler.route_snapshots("profile")[0], 200)
+
     def test_not_found_path_is_escaped_in_breadcrumb(self):
         self.handler.path = "/unknown/%3Cmarker%3E"
         self.handler.headers = Message()

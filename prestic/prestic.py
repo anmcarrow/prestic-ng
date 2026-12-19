@@ -838,7 +838,7 @@ class WebRequestHandler(BaseHTTPRequestHandler):
             browse = _web_link(f"/{profile_path}/browse/{snapshot_path}/", "browse")
             diff = _web_link(f"/{profile_path}/diff/{_web_component(prev_id)}..{snapshot_path}", "diff")
             links = _HtmlFragment(f"{browse} | {diff}")
-            table.append([s["short_id"], format_date(s["time"]), str(s["hostname"]), str(s["tags"]), str(s["paths"]), links])
+            table.append([s["short_id"], format_date(s["time"]), str(s["hostname"]), str(s.get("tags", [])), str(s["paths"]), links])
             prev_id = s["short_id"]
         table.reverse()
         return (200, self.gen_table(table, ["ID", "Time", "Host", "Tags", "Paths", "Actions"]))
