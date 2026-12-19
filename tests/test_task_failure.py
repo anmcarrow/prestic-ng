@@ -53,3 +53,25 @@ class TaskFailureTests(unittest.TestCase):
         self.assertEqual(task.run.call_count, 3)
         self.assertEqual(task.run.call_args_list[1].args[0], ["unlock"])
         self.assertEqual(handler.save_state.call_args.args[1]["exit_code"], 0)
+
+    def test_start_failure_records_error_and_reschedules(self):
+        task = MagicMock()
+        task.name = "test"
+        task.command = ["backup"]
+        task.__getitem__.return_value = False
+        task.run.side_effect = FileNotFoundError("sensitive argument")
+        handler = ServiceHandler.__new__(ServiceHandler)
+        handler.gui = None
+        handler.save_state = Mock()
+        handler.set_status = Mock()
+
+        with tempfile.TemporaryDirectory() as temporary, patch(
+            "prestic.prestic.PROG_HOME", Path(temporary)
+        ), self.assertLogs(level="ERROR") as logs:
+            handler.run_task(task)
+
+        self.assertEqual(handler.save_state.call_args.args[1]["exit_code"], -1)
+        self.assertEqual(handler.save_state.call_args.args[1]["pid"], 0)
+        self.assertIn("FAILED", handler.set_status.call_args.args[0])
+        task.set_last_run.assert_called_once()
+        self.assertNotIn("sensitive argument", "\n".join(logs.output))

@@ -499,7 +499,15 @@ class ServiceHandler(BaseHandler):
                 self.gui.icon = Image.open(PROG_ICON_PATH.parent / "icon-run.png").convert("RGBA")
                 self.gui.update_menu()
 
-            proc = task.run(cmd_args, stdout=PIPE, stderr=STDOUT)
+            try:
+                proc = task.run(cmd_args, stdout=PIPE, stderr=STDOUT)
+            except OSError:
+                logging.error("Unable to start Restic for task %s", task.name)
+                task_log("Unable to start Restic.")
+                if self.gui:
+                    self.gui.icon = Image.open(PROG_ICON_PATH).convert("RGBA")
+                    self.gui.update_menu()
+                return None, -1
             last_line = None
 
             self.save_state(task.name, {"pid": proc.pid})
