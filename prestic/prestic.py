@@ -195,7 +195,7 @@ class Profile:
 
         return env, args
 
-    def run(self, cmd_args=[], text_output=True, stdout=None, stderr=None):
+    def run(self, cmd_args=[], text_output=True, stdout=None, stderr=None, update_schedule=True):
         env, args = self.get_command(cmd_args)
 
         p_args = {"args": args, "env": {**os.environ, **env}, "stdout": stdout, "stderr": stderr}
@@ -212,8 +212,9 @@ class Profile:
             if stdout is not None or stderr is not None:
                 p_args["creationflags"] |= 0x08000000  # CREATE_NO_WINDOW
 
-        self.last_run = datetime.now()
-        self.next_run = None  # Disable scheduling while running
+        if update_schedule:
+            self.last_run = datetime.now()
+            self.next_run = None  # Disable scheduling while running
 
         logging.info("running Restic")
         return Popen(**p_args)
@@ -784,7 +785,7 @@ def _web_restic(profile, args):
     timeout = float(profile["webui-timeout"])
     if not 0 <= timeout < float("inf"):
         raise ValueError("webui-timeout must be a non-negative finite number")
-    process = profile.run(args, stdout=PIPE, text_output=False)
+    process = profile.run(args, stdout=PIPE, text_output=False, update_schedule=False)
     return _WebResticStream(process, timeout)
 
 

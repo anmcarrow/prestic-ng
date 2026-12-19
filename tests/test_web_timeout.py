@@ -1,6 +1,7 @@
 import subprocess
 import sys
 import unittest
+from datetime import datetime
 from email.message import Message
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock
@@ -47,6 +48,19 @@ class WebTimeoutTests(unittest.TestCase):
 
     def test_timeout_defaults_to_1800_seconds(self):
         self.assertEqual(Profile("test")["webui-timeout"], "1800")
+
+    def test_web_operation_preserves_task_schedule(self):
+        profile = Profile("test", {
+            "executable": [sys.executable, "-c", "print('output')"],
+        })
+        profile.last_run = datetime(2026, 1, 1)
+        profile.next_run = datetime(2026, 1, 2)
+
+        with _web_restic(profile, ["snapshots"]) as stream:
+            self.assertEqual(stream.read(), b"output\n")
+
+        self.assertEqual(profile.last_run, datetime(2026, 1, 1))
+        self.assertEqual(profile.next_run, datetime(2026, 1, 2))
 
     def test_disconnect_before_headers_stops_process(self):
         process = self.process("import time; time.sleep(10)")
