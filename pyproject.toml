@@ -1,23 +1,27 @@
 [build-system]
-requires = ["setuptools>=45", "wheel"]
+requires = ["setuptools>=77.0.3", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "prestic"
 version = "0.0.2"
-description = "Prestic is a profile manager and task scheduler for restic"
+description = "Profile manager and task scheduler for restic backups"
 readme = "README.md"
 requires-python = ">=3.12"
-license = {text = "MIT"}
+license = "MIT"
+license-files = ["LICENSE"]
+keywords = ["backup", "restic", "scheduler"]
 authors = [
     {name = "Andrey Makarov", email = "mb@aamcarrow.info"}
 ]
 classifiers = [
+    "Development Status :: 3 - Alpha",
     "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
-    "License :: OSI Approved :: MIT License",
     "Operating System :: OS Independent",
+    "Topic :: System :: Archiving :: Backup",
 ]
 dependencies = [
     "pystray",
@@ -28,6 +32,8 @@ dependencies = [
 
 [project.urls]
 Homepage = "https://github.com/anmcarrow/prestic-ng"
+Repository = "https://github.com/anmcarrow/prestic-ng"
+Issues = "https://github.com/anmcarrow/prestic-ng/issues"
 
 [project.scripts]
 prestic = "prestic:main"
