@@ -1,6 +1,7 @@
 import io
 import json
 import unittest
+from email.message import Message
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -73,6 +74,9 @@ class WebHtmlTests(unittest.TestCase):
 
     def test_not_found_path_is_escaped_in_breadcrumb(self):
         self.handler.path = "/unknown/%3Cmarker%3E"
+        self.handler.headers = Message()
+        self.handler.headers["Host"] = "localhost:8711"
+        self.handler.server = SimpleNamespace(server_address=("127.0.0.1", 8711))
         self.handler.wfile = io.BytesIO()
         self.handler.send_response = Mock()
         self.handler.send_header = Mock()

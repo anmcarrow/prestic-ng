@@ -49,6 +49,10 @@ To have a notifications on MacOS you should allow the from-scripts-notifications
 - Start gui and scheduler: `prestic --gui`
 - Start scheduler only: `prestic --service`
 
+The local web interface accepts requests for `localhost` and `127.0.0.1`.
+It does not require authentication: other users and processes on the same
+machine can access it. Do not expose it through a network proxy.
+
 ## Keyring
 The keyring allows you to let your operating system store repository passwords encrypted in your
 user profile. This is the best password method if it is available to you.

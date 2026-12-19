@@ -774,7 +774,47 @@ class WebRequestHandler(BaseHTTPRequestHandler):
             while data := content.read(64 * 1024):
                 self.wfile.write(data)
 
+    def _local_request(self):
+        hosts = self.headers.get_all("Host", [])
+        origins = self.headers.get_all("Origin", [])
+        if len(hosts) != 1 or len(origins) > 1:
+            return False
+        if any(ord(char) <= 32 or ord(char) == 127 for value in hosts + origins for char in value):
+            return False
+        try:
+            host = urllib.parse.urlsplit(f"//{hosts[0]}")
+            if (
+                host.hostname not in {"localhost", "127.0.0.1"}
+                or host.username is not None
+                or host.password is not None
+                or host.path
+                or host.query
+                or host.fragment
+                or host.port not in (None, self.server.server_address[1])
+            ):
+                return False
+            if origins:
+                origin = urllib.parse.urlsplit(origins[0])
+                if (
+                    origin.scheme != "http"
+                    or origin.hostname != host.hostname
+                    or origin.username is not None
+                    or origin.password is not None
+                    or origin.path
+                    or origin.query
+                    or origin.fragment
+                    or (origin.port if origin.port is not None else 80)
+                    != (host.port if host.port is not None else 80)
+                ):
+                    return False
+        except ValueError:
+            return False
+        return True
+
     def do_GET(self):
+        if not self._local_request():
+            self.send_error(403)
+            return
         routes = [
             (r"^([^/]+)/diff/([a-z0-9]{6,})\.\.([a-z0-9]{6,})$", self.route_diff),  # Browse files in snapshot
             (r"^([^/]+)/download/([a-z0-9]{6,})(/.*)$", self.route_download),  # Download path in snapshot
