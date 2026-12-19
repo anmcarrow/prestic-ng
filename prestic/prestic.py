@@ -515,7 +515,7 @@ class ServiceHandler(BaseHandler):
 
         # This naive method could be a problem, we should check the lock time ourselves
         # see https://github.com/restic/restic/pull/2391
-        if ret == 1 and "remove stale locks" in output[-1]:
+        if ret == 1 and output and "remove stale locks" in output[-1]:
             logging.warning("task failed because of a stale lock. attempting unlock...")
             if try_run(["unlock"])[1] == 0:
                 output, ret = try_run()
