@@ -24,10 +24,12 @@ class WebCacheTests(unittest.TestCase):
         self.handler.snapshots_cache = {}
 
     def profile(self, name, output, status=0):
-        process = Mock(stdout=io.StringIO(output))
-        process.wait.return_value = status
-        profile = Mock(name=name)
+        process = Mock(stdout=io.BytesIO(output.encode()), returncode=None)
+        process.wait.side_effect = lambda **kwargs: setattr(process, "returncode", status) or status
+        process.poll.side_effect = lambda: process.returncode
+        profile = unittest.mock.MagicMock(name=name)
         profile.name = name
+        profile.__getitem__.return_value = "1800"
         profile.run.return_value = process
         self.handler.profiles[name] = profile
         return profile, process
@@ -52,10 +54,11 @@ class WebCacheTests(unittest.TestCase):
         self.assertEqual(self.handler.route_browse("test", "abcdef12")[0], 502)
         self.assertEqual(self.handler.snapshots_cache, {})
         self.assertTrue(process.stdout.closed)
-        process.wait.assert_called_once()
+        self.assertEqual(process.wait.call_count, 2)
 
-        replacement = Mock(stdout=io.StringIO(node("complete")))
+        replacement = Mock(stdout=io.BytesIO(node("complete").encode()), returncode=0)
         replacement.wait.return_value = 0
+        replacement.poll.return_value = 0
         profile.run.return_value = replacement
         status, content = self.handler.route_browse("test", "abcdef12")
         self.assertEqual(status, 200)

@@ -53,6 +53,11 @@ The local web interface accepts requests for `localhost` and `127.0.0.1`.
 It does not require authentication: other users and processes on the same
 machine can access it. Do not expose it through a network proxy.
 
+Web UI Restic operations are stopped after 1800 seconds without output by
+default; active transfers have no overall time limit. Set `webui-timeout` in a
+profile to another number of seconds, or `0` to disable this inactivity
+timeout. A timeout during a download interrupts the response.
+
 On POSIX, PRestic restricts its data and log directories to `0700` and its
 status and log files to `0600`. Existing symlinks remain supported: permissions
 of a linked directory itself are not changed, so protect its target and parent
@@ -102,6 +107,8 @@ cpu-priority =
 io-priority =
 # (int) Time to wait and retry if the repository is locked (seconds)
 wait-for-lock =
+# (seconds) Web UI Restic inactivity timeout; 0 disables it
+webui-timeout = 1800
 
 # (string) repository uri
 repository = sftp:user@domain:folder

@@ -7,8 +7,16 @@ from prestic.prestic import WebRequestHandler
 
 
 class DownloadProfile:
+    def __getitem__(self, key):
+        return "1800"
+
     def run(self, args, **kwargs):
-        return SimpleNamespace(stdout=io.BytesIO(b"download"))
+        return SimpleNamespace(
+            stdout=io.BytesIO(b"download"),
+            returncode=0,
+            wait=lambda **kwargs: 0,
+            poll=lambda: 0,
+        )
 
 
 class WebDownloadTests(unittest.TestCase):
@@ -32,3 +40,4 @@ class WebDownloadTests(unittest.TestCase):
     def test_unknown_download_type_defaults_to_octet_stream(self):
         response = self.handler.route_download("test", "abcdef12", "/file.unknownextensionxyz")
         self.assertEqual(response[2], "application/octet-stream")
+        response[1].close()

@@ -21,9 +21,10 @@ from http.server import BaseHTTPRequestHandler
 from io import StringIO, BytesIO
 from math import floor, ceil
 from pathlib import Path, PurePosixPath
+from queue import Empty, Full, Queue
 from subprocess import Popen, PIPE, STDOUT
 from socketserver import TCPServer
-from threading import Thread
+from threading import Event, Thread
 import subprocess
 
 try:
@@ -65,6 +66,7 @@ class Profile:
         ("schedule", "str", None, None),
         ("notifications", "bool", None, True),
         ("wait-for-lock", "str", None, None),
+        ("webui-timeout", "str", None, "1800"),
         ("cpu-priority", "str", None, None),
         ("io-priority", "str", None, None),
         ("limit-upload", "size", None, None),
@@ -682,6 +684,97 @@ def _web_cell(value):
     return str(value) if isinstance(value, _HtmlFragment) else html.escape(str(value), quote=True)
 
 
+class _WebResticStream:
+    def __init__(self, process, timeout):
+        self.process = process
+        self.timeout = float(timeout)
+        if self.timeout < 0:
+            raise ValueError("webui-timeout must not be negative")
+        self.stopped = Event()
+        self.chunks = Queue(maxsize=1)
+        self.buffer = b""
+        self.eof = False
+        self.reader = Thread(target=self._read_output, daemon=True)
+        self.reader.start()
+
+    def _read_output(self):
+        try:
+            while not self.stopped.is_set():
+                try:
+                    item = (self.process.stdout.read1(65536), None)
+                except OSError as error:
+                    item = (b"", error)
+                while not self.stopped.is_set():
+                    try:
+                        self.chunks.put(item, timeout=0.1)
+                        break
+                    except Full:
+                        continue
+                if not item[0]:
+                    break
+        finally:
+            self.process.stdout.close()
+
+    def _chunk(self):
+        if self.eof:
+            return b""
+        try:
+            data, error = self.chunks.get(timeout=self.timeout or None)
+        except Empty:
+            raise TimeoutError("Restic produced no output before the Web UI timeout") from None
+        if error:
+            raise error
+        if not data:
+            self.eof = True
+            try:
+                self.process.wait(timeout=self.timeout or None)
+            except subprocess.TimeoutExpired:
+                raise TimeoutError("Restic did not exit before the Web UI timeout") from None
+        return data
+
+    def read(self, size=-1):
+        if size < 0:
+            chunks = [self.buffer]
+            self.buffer = b""
+            while data := self._chunk():
+                chunks.append(data)
+            return b"".join(chunks)
+        if not self.buffer:
+            self.buffer = self._chunk()
+        data, self.buffer = self.buffer[:size], self.buffer[size:]
+        return data
+
+    def __iter__(self):
+        while True:
+            while b"\n" not in self.buffer and not self.eof:
+                self.buffer += self._chunk()
+            if not self.buffer:
+                break
+            line, separator, self.buffer = self.buffer.partition(b"\n")
+            yield line + separator
+
+    def close(self):
+        self.stopped.set()
+        if self.process.poll() is None:
+            self.process.kill()
+        self.process.wait()
+        self.reader.join(timeout=1)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        self.close()
+
+
+def _web_restic(profile, args):
+    timeout = float(profile["webui-timeout"])
+    if not 0 <= timeout < float("inf"):
+        raise ValueError("webui-timeout must be a non-negative finite number")
+    process = profile.run(args, stdout=PIPE, text_output=False)
+    return _WebResticStream(process, timeout)
+
+
 class WebRequestHandler(BaseHTTPRequestHandler):
     """Handler"""
 
@@ -731,7 +824,11 @@ class WebRequestHandler(BaseHTTPRequestHandler):
     def route_snapshots(self, profile_name):
         if not (profile := self.profiles.get(profile_name)):
             return (404, "Profile not found")
-        if not (snapshots := json.load(profile.run(["snapshots", "--json"], stdout=PIPE).stdout)):
+        with _web_restic(profile, ["snapshots", "--json"]) as stream:
+            data = stream.read()
+            if stream.process.returncode:
+                return (502, "Unable to list snapshots")
+        if not (snapshots := json.loads(data)):
             return (404, "No snapshot found")
         prev_id = None
         table = []
@@ -749,17 +846,16 @@ class WebRequestHandler(BaseHTTPRequestHandler):
     def route_diff(self, profile_name, snapshot1, snapshot2):
         if not (profile := self.profiles.get(profile_name)):
             return (404, "Profile not found")
-        proc = profile.run(["diff", snapshot1, snapshot2], stdout=PIPE, text_output=False)
-        return (200, proc.stdout, "text/plain")
+        return (200, _web_restic(profile, ["diff", snapshot1, snapshot2]), "text/plain")
 
     def route_download(self, profile_name, snapshot_id, browse_path):
         if not (profile := self.profiles.get(profile_name)):
             return (404, "Profile not found")
-        proc = profile.run(["dump", snapshot_id, browse_path], stdout=PIPE, text_output=False)
+        stream = _web_restic(profile, ["dump", snapshot_id, browse_path])
         content_type, _encoding = mimetypes.guess_type(browse_path)
         return (
             200,
-            proc.stdout,
+            stream,
             content_type or "application/octet-stream",
             {
                 "Content-Disposition": "attachment",
@@ -777,9 +873,8 @@ class WebRequestHandler(BaseHTTPRequestHandler):
         if cache_key not in self.snapshots_cache:
             self.snapshots_cache.clear()
             files = {}
-            proc = profile.run(["ls", "--json", snapshot_id], stdout=PIPE)
-            try:
-                for line in proc.stdout:
+            with _web_restic(profile, ["ls", "--json", snapshot_id]) as stream:
+                for line in stream:
                     f = json.loads(line)
                     if f and f["struct_type"] == "node":
                         parent_path = str(PurePosixPath(f["path"]).parent).strip("/")
@@ -789,14 +884,8 @@ class WebRequestHandler(BaseHTTPRequestHandler):
                         if parent_path not in files:
                             files[parent_path] = []
                         files[parent_path].append([f["name"], f["type"], f["size"] if "size" in f else "", f["mtime"]])
-                if proc.wait() != 0:
+                if stream.process.returncode:
                     return (502, "Unable to list snapshot")
-            except BaseException:
-                proc.kill()
-                proc.wait()
-                raise
-            finally:
-                proc.stdout.close()
             self.snapshots_cache[cache_key] = files
 
         if path not in self.snapshots_cache[cache_key]:
@@ -820,27 +909,34 @@ class WebRequestHandler(BaseHTTPRequestHandler):
         return (200, self.gen_table(table, ["Name", "Size", "Date modified", "Download"]))
 
     def respond(self, code, content, content_type="text/html; charset=utf-8", headers=None):
-        self.send_response(code)
-        self.send_header("Content-type", content_type)
-        self.send_header("X-Content-Type-Options", "nosniff")
-        for name, value in (headers or {}).items():
-            self.send_header(name, value)
-        self.end_headers()
-        if type(content) is str:
-            segments = []
-            path = urllib.parse.unquote(self.path.split("?")[0])
-            path = PurePosixPath(path)
-            while str(path) != "/":
-                segments.append(_web_link(urllib.parse.quote(str(path), safe="/"), path.name))
-                path = path.parent
-            segments.append(_web_link("/", "Home"))
-            content = f"<h2>{' / '.join(reversed(segments))}</h2>" + content
-            self.wfile.write((self.template % content).encode("utf-8"))
-        elif type(content) is bytes:
-            self.wfile.write(content)
-        else:
-            while data := content.read(64 * 1024):
-                self.wfile.write(data)
+        try:
+            self.send_response(code)
+            self.send_header("Content-type", content_type)
+            self.send_header("X-Content-Type-Options", "nosniff")
+            for name, value in (headers or {}).items():
+                self.send_header(name, value)
+            self.end_headers()
+            if type(content) is str:
+                segments = []
+                path = urllib.parse.unquote(self.path.split("?")[0])
+                path = PurePosixPath(path)
+                while str(path) != "/":
+                    segments.append(_web_link(urllib.parse.quote(str(path), safe="/"), path.name))
+                    path = path.parent
+                segments.append(_web_link("/", "Home"))
+                content = f"<h2>{' / '.join(reversed(segments))}</h2>" + content
+                self.wfile.write((self.template % content).encode("utf-8"))
+            elif type(content) is bytes:
+                self.wfile.write(content)
+            else:
+                while data := content.read(64 * 1024):
+                    self.wfile.write(data)
+        except TimeoutError:
+            self.close_connection = True
+            logging.warning("Restic Web UI operation timed out")
+        finally:
+            if isinstance(content, _WebResticStream):
+                content.close()
 
     def _local_request(self):
         hosts = self.headers.get_all("Host", [])
@@ -896,7 +992,10 @@ class WebRequestHandler(BaseHTTPRequestHandler):
 
         for route_path, route_action in routes:
             if m := re.match(route_path, path):
-                self.respond(*route_action(*m.groups()))
+                try:
+                    self.respond(*route_action(*m.groups()))
+                except TimeoutError:
+                    self.respond(504, "Restic operation timed out")
                 return
         self.respond(404, "Not found")
 

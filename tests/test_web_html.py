@@ -19,10 +19,17 @@ class FakeProfile:
         self.snapshots = snapshots or []
 
     def __getitem__(self, key):
+        if key == "webui-timeout":
+            return "1800"
         return self.values[key]
 
     def run(self, args, **kwargs):
-        return SimpleNamespace(stdout=io.StringIO(json.dumps(self.snapshots)))
+        return SimpleNamespace(
+            stdout=io.BytesIO(json.dumps(self.snapshots).encode()),
+            returncode=0,
+            wait=lambda **kwargs: 0,
+            poll=lambda: 0,
+        )
 
 
 class WebHtmlTests(unittest.TestCase):
