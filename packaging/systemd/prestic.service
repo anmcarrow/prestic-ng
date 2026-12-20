@@ -1,0 +1,28 @@
+[Unit]
+Description=PRestic Restic backup scheduler
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=@SERVICE_USER@
+Group=@SERVICE_USER@
+Environment=HOME=/var/lib/prestic
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+EnvironmentFile=-/etc/prestic/proxy.env
+WorkingDirectory=/var/lib/prestic
+StateDirectory=prestic
+StateDirectoryMode=0700
+UMask=0077
+ExecStartPre=/opt/prestic/current/venv/bin/prestic --check-config --config /etc/prestic/config.ini --data-dir /var/lib/prestic
+ExecStart=/opt/prestic/current/venv/bin/prestic --headless --service --config /etc/prestic/config.ini --data-dir /var/lib/prestic
+Restart=on-failure
+RestartSec=10s
+TimeoutStopSec=45s
+KillMode=control-group
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+
+[Install]
+WantedBy=multi-user.target

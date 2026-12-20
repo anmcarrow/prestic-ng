@@ -19,7 +19,7 @@ import smtplib
 import ssl
 import subprocess
 from argparse import ArgumentParser
-from configparser import ConfigParser
+from configparser import ConfigParser, Error as ConfigParserError
 from copy import deepcopy
 from datetime import datetime, timedelta
 from email.message import EmailMessage
@@ -36,12 +36,7 @@ from threading import Event, Lock, Thread
 from urllib.error import URLError
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-try:
-    from base64 import b64decode
-    from PIL import Image
-    import pystray
-except:
-    pystray = None
+from base64 import b64decode
 
 try:
     import keyring
@@ -136,10 +131,11 @@ class SourcePreconditionError(Exception):
     """A required backup source is missing or unavailable."""
 
 
-if sys.platform == "win32" and Path(os.getenv("APPDATA")).exists():
-    PROG_HOME = Path(os.getenv("APPDATA")).joinpath(PROG_NAME)
+if sys.platform == "win32" and os.getenv("APPDATA") and Path(os.environ["APPDATA"]).exists():
+    _DEFAULT_PROG_HOME = Path(os.environ["APPDATA"]).joinpath(PROG_NAME)
 else:
-    PROG_HOME = Path.home().joinpath("." + PROG_NAME)
+    _DEFAULT_PROG_HOME = Path.home().joinpath("." + PROG_NAME)
+PROG_HOME = Path(os.environ.get("PRESTIC_HOME", _DEFAULT_PROG_HOME)).expanduser()
 
 
 class Profile:
@@ -817,11 +813,12 @@ class _NoRedirectHandler(HTTPRedirectHandler):
 class BaseHandler:
     recover_interrupted_runs = False
 
-    def __init__(self, config_file=None):
+    def __init__(self, config_file=None, *, create_data_dir=True):
         self.config_file = Path(config_file) if config_file else Path(PROG_HOME, "config.ini")
-        _ensure_private_directory(PROG_HOME)
-        if self.config_file.parent != Path(PROG_HOME):
-            self.config_file.parent.mkdir(exist_ok=True)
+        if create_data_dir:
+            _ensure_private_directory(PROG_HOME)
+            if self.config_file.parent != Path(PROG_HOME):
+                self.config_file.parent.mkdir(exist_ok=True)
         self.running = False
         self.load_config()
 
@@ -831,9 +828,13 @@ class BaseHandler:
         config.optionxform = lambda x: str(x) if x.startswith("env.") else x.lower()
 
         if config.read(self.config_file):
+            self.config_source = self.config_file
             logging.info(f"configuration loaded from file {self.config_file}")
         elif config.read(Path(__file__).parent.joinpath("prestic.ini")):
+            self.config_source = Path(__file__).parent.joinpath("prestic.ini")
             logging.info(f"configuration loaded from file prestic.ini")
+        else:
+            self.config_source = None
 
         status.read(Path(PROG_HOME, "status.ini"))
 
@@ -973,7 +974,7 @@ class ServiceHandler(BaseHandler):
     recover_interrupted_runs = True
     shutdown_grace_seconds = 30
 
-    def __init__(self, config_file=None):
+    def __init__(self, config_file=None, *, headless=False):
         self.cancel_event = Event()
         self._active_process_lock = Lock()
         self._termination_lock = Lock()
@@ -981,6 +982,7 @@ class ServiceHandler(BaseHandler):
         self._task_finished = Event()
         self._task_finished.set()
         self._task_cancelled = False
+        self.headless = headless
         super().__init__(config_file)
 
     def _set_active_process(self, process):
@@ -1655,78 +1657,85 @@ class ServiceHandler(BaseHandler):
         self.set_status("service started")
 
         Thread(target=self.proc_scheduler, name="scheduler").start()
-        Thread(target=self.proc_webui, name="webui").start()
+        if self.headless:
+            self.webui_server = None
+            self.gui = None
+        else:
+            Thread(target=self.proc_webui, name="webui").start()
 
-        try:
-            icon = Image.open(PROG_ICON_PATH).convert("RGBA")
-            self.icons = {
-                "norm": icon,
-                "busy": Image.alpha_composite(Image.new("RGBA", icon.size, (0, 0, 0, 255)), icon),
-                "fail": Image.alpha_composite(Image.new("RGBA", icon.size, (255, 0, 0, 255)), icon),
-            }
+            try:
+                from PIL import Image
+                import pystray
 
-            def make_cb(fn, arg):  # Binds fn to arg
-                return lambda: fn(arg)
+                icon = Image.open(PROG_ICON_PATH).convert("RGBA")
+                self.icons = {
+                    "norm": icon,
+                    "busy": Image.alpha_composite(Image.new("RGBA", icon.size, (0, 0, 0, 255)), icon),
+                    "fail": Image.alpha_composite(Image.new("RGBA", icon.size, (255, 0, 0, 255)), icon),
+                }
 
-            def on_run_now_click(task):
-                if task["notifications"]:
-                    self.notify(f"The task {task.name} will run next")
-                task.next_run = datetime.now()
+                def make_cb(fn, arg):  # Binds fn to arg
+                    return lambda: fn(arg)
 
-            def on_log_click(task):
-                if log_file := self.state[task.name].get("log_file", ""):
-                    os_open_url(Path(PROG_HOME, "logs", log_file))
+                def on_run_now_click(task):
+                    if task["notifications"]:
+                        self.notify(f"The task {task.name} will run next")
+                    task.next_run = datetime.now()
 
-            def tasks_menu():
-                for task in self.tasks:
-                    status = task_status(task, self.state)
-                    activity = (
-                        f"{status['activity'].title()} for "
-                        f"{_format_duration(status['active_duration'])}"
-                        if status["activity"] in {"running", "starting", "retrying"}
-                        else status["attempt_status"]
-                    )
-                    task_menu = pystray.Menu(
-                        pystray.MenuItem(task.description, lambda: 1),
-                        pystray.Menu.SEPARATOR,
-                        pystray.MenuItem(f"Status: {activity}", lambda: 1),
-                        pystray.MenuItem(
-                            f"Last completed: {status['completed_status']} "
-                            f"{time_diff(datetime.fromtimestamp(status['completed_at'])) if status['completed_at'] else 'never'} "
-                            f"({_format_duration(status['completed_duration'])})",
-                            lambda: 1,
-                        ),
-                        pystray.MenuItem(
-                            f"Last successful backup: "
-                            f"{time_diff(datetime.fromtimestamp(status['successful_backup_at'])) if status['successful_backup_at'] else 'never'}",
-                            lambda: 1,
-                        ),
-                        pystray.MenuItem(f"Freshness: {status['freshness']}", lambda: 1),
-                        pystray.Menu.SEPARATOR,
-                        pystray.MenuItem(f"Next run: {time_diff(task.next_run)}", lambda: 1),
-                        pystray.MenuItem(
-                            f"Last log: {time_diff(task.last_run)}", make_cb(on_log_click, task)
-                        ),
-                        pystray.Menu.SEPARATOR,
-                        pystray.MenuItem("Run Now", make_cb(on_run_now_click, task)),
-                    )
-                    yield pystray.MenuItem(task.name, task_menu)
+                def on_log_click(task):
+                    if log_file := self.state[task.name].get("log_file", ""):
+                        os_open_url(Path(PROG_HOME, "logs", log_file))
 
-            self.gui = pystray.Icon(
-                name=PROG_NAME,
-                icon=icon,
-                menu=pystray.Menu(
-                    pystray.MenuItem("Tasks", pystray.Menu(tasks_menu)),
-                    pystray.MenuItem("Open web interface", lambda: os_open_url(self.webui_url)),
-                    pystray.MenuItem("Open prestic folder", lambda: os_open_url(PROG_HOME)),
-                    pystray.MenuItem("Reload config", lambda: self.load_config()),
-                    pystray.MenuItem("Quit", lambda: self.stop()),
-                ),
-            )
-            self.gui.run()
-        except Exception as e:
-            logging.warning("pystray (gui) couldn't be initialized...")
-            logging.warning(f"proc_gui error: {type(e).__name__} '{e}'")
+                def tasks_menu():
+                    for task in self.tasks:
+                        status = task_status(task, self.state)
+                        activity = (
+                            f"{status['activity'].title()} for "
+                            f"{_format_duration(status['active_duration'])}"
+                            if status["activity"] in {"running", "starting", "retrying"}
+                            else status["attempt_status"]
+                        )
+                        task_menu = pystray.Menu(
+                            pystray.MenuItem(task.description, lambda: 1),
+                            pystray.Menu.SEPARATOR,
+                            pystray.MenuItem(f"Status: {activity}", lambda: 1),
+                            pystray.MenuItem(
+                                f"Last completed: {status['completed_status']} "
+                                f"{time_diff(datetime.fromtimestamp(status['completed_at'])) if status['completed_at'] else 'never'} "
+                                f"({_format_duration(status['completed_duration'])})",
+                                lambda: 1,
+                            ),
+                            pystray.MenuItem(
+                                f"Last successful backup: "
+                                f"{time_diff(datetime.fromtimestamp(status['successful_backup_at'])) if status['successful_backup_at'] else 'never'}",
+                                lambda: 1,
+                            ),
+                            pystray.MenuItem(f"Freshness: {status['freshness']}", lambda: 1),
+                            pystray.Menu.SEPARATOR,
+                            pystray.MenuItem(f"Next run: {time_diff(task.next_run)}", lambda: 1),
+                            pystray.MenuItem(
+                                f"Last log: {time_diff(task.last_run)}", make_cb(on_log_click, task)
+                            ),
+                            pystray.Menu.SEPARATOR,
+                            pystray.MenuItem("Run Now", make_cb(on_run_now_click, task)),
+                        )
+                        yield pystray.MenuItem(task.name, task_menu)
+
+                self.gui = pystray.Icon(
+                    name=PROG_NAME,
+                    icon=icon,
+                    menu=pystray.Menu(
+                        pystray.MenuItem("Tasks", pystray.Menu(tasks_menu)),
+                        pystray.MenuItem("Open web interface", lambda: os_open_url(self.webui_url)),
+                        pystray.MenuItem("Open prestic folder", lambda: os_open_url(PROG_HOME)),
+                        pystray.MenuItem("Reload config", lambda: self.load_config()),
+                        pystray.MenuItem("Quit", lambda: self.stop()),
+                    ),
+                )
+                self.gui.run()
+            except Exception as e:
+                logging.warning("pystray (gui) couldn't be initialized...")
+                logging.warning(f"proc_gui error: {type(e).__name__} '{e}'")
 
         while self.running:
             self.cancel_event.wait(60)
@@ -2249,42 +2258,120 @@ def parse_duration(duration):
 
 
 def main(argv=None):
+    global PROG_HOME
+
     parser = ArgumentParser(description="Prestic Backup Manager (for restic)")
     parser.add_argument("-c", "--config", default=None, help="config file")
     parser.add_argument("-p", "--profile", default="default", help="profile to use")
     parser.add_argument("--status", action="store_true", help="show task status and backup freshness")
     parser.add_argument("--status-json", action="store_true", help="emit task status as JSON")
     parser.add_argument("--service", const=True, action="store_const", help="start service")
+    parser.add_argument(
+        "--headless",
+        action="store_true",
+        help="run service without tray or local web interface (requires --service)",
+    )
+    parser.add_argument("--data-dir", default=None, help="PRestic state directory")
+    parser.add_argument(
+        "--check-config",
+        action="store_true",
+        help="validate configuration without creating state or starting Restic",
+    )
+    parser.add_argument("--tui", action="store_true", help="show interactive task status")
+    parser.add_argument(
+        "--tui-theme",
+        choices=("auto", "dark", "light", "high-contrast", "mono"),
+        default="auto",
+        help="color theme for --tui",
+    )
     parser.add_argument("--keyring", const=True, action="store_const", help="keyring management")
     parser.add_argument("command", nargs="*", help="restic command to run...")
     args = parser.parse_args(argv)
+    if args.config:
+        args.config = str(Path(args.config).expanduser())
+
+    if args.headless and not args.service:
+        parser.error("--headless requires --service")
+    if args.tui_theme != "auto" and not args.tui:
+        parser.error("--tui-theme requires --tui")
+    if args.tui and (
+        args.status or args.status_json or args.service or args.keyring or args.command
+    ):
+        parser.error("--tui cannot be combined with another mode or a Restic command")
+    if args.check_config and (
+        args.status or args.status_json or args.service or args.keyring or args.tui or args.command
+    ):
+        parser.error("--check-config cannot be combined with another mode or a Restic command")
+
+    selected_prog_home = Path(args.data_dir).expanduser() if args.data_dir else PROG_HOME
+    if not selected_prog_home.is_absolute():
+        parser.error("--data-dir and PRESTIC_HOME must be absolute paths")
+    previous_prog_home = PROG_HOME
+    PROG_HOME = selected_prog_home
 
     logging.basicConfig(format="[%(levelname)s] %(message)s", level=logging.INFO)
 
-    if args.status or args.status_json:
-        handler = BaseHandler(args.config)
-        handler.dump_status(as_json=args.status_json)
-        return
-    if args.service:
-        handler = ServiceHandler(args.config)
-    elif args.keyring:
-        handler = KeyringHandler(args.config)
-    else:
-        handler = CommandHandler(args.config)
-
+    previous_sigterm_handler = None
+    handler = None
     try:
+        if args.check_config:
+            config_file = Path(args.config).expanduser() if args.config else Path(PROG_HOME, "config.ini")
+            if not config_file.is_file():
+                parser.error(f"configuration file not found: {config_file}")
+            try:
+                handler = BaseHandler(args.config, create_data_dir=False)
+            except (OSError, ConfigParserError, ValueError) as error:
+                parser.error(f"invalid configuration: {error}")
+            if handler.config_source != handler.config_file:
+                parser.error(f"could not read configuration file: {handler.config_file}")
+            print(f"Configuration valid: {handler.config_file}")
+            return 0
+
+        if args.tui:
+            if not getattr(sys.stdin, "isatty", lambda: False)() or not getattr(
+                sys.stdout, "isatty", lambda: False
+            )():
+                parser.error("--tui requires an interactive terminal; use --status or --status-json")
+            handler = BaseHandler(args.config, create_data_dir=False)
+            from .tui import run_tui
+
+            run_tui(
+                handler.tasks,
+                Path(PROG_HOME, "status.ini"),
+                initial_state=handler.state,
+                theme=args.tui_theme,
+            )
+            return 0
+
+        if args.status or args.status_json:
+            handler = BaseHandler(args.config)
+            handler.dump_status(as_json=args.status_json)
+            return 0
+        if args.service:
+            handler = ServiceHandler(args.config, headless=args.headless)
+        elif args.keyring:
+            handler = KeyringHandler(args.config)
+        else:
+            handler = CommandHandler(args.config)
+
+        if args.service:
+            previous_sigterm_handler = signal.getsignal(signal.SIGTERM)
+            signal.signal(signal.SIGTERM, lambda _signum, _frame: handler.stop(0))
         handler.run(args.profile, args.command)
     except KeyboardInterrupt:
+        if handler is None:
+            return 130
         handler.stop()
+    finally:
+        if previous_sigterm_handler is not None:
+            signal.signal(signal.SIGTERM, previous_sigterm_handler)
+        PROG_HOME = previous_prog_home
 
 
 def gui():
     # Fixes some issues when invoked by pythonw.exe (but we should use .prestic/stderr.txt I suppose)
     sys.stdout = sys.stdout or open(os.devnull, "w", encoding="utf-8")
     sys.stderr = sys.stderr or open(os.devnull, "w", encoding="utf-8")
-
-    if not pystray:
-        logging.warning("pystray module is not available. GUI functionality is disabled.")
 
     main([*sys.argv[1:], "--service"])
 

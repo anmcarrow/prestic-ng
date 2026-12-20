@@ -26,6 +26,7 @@ classifiers = [
 dependencies = [
     "pystray",
     "keyring",
+    "prompt-toolkit>=3.0.52",
     "pillow>=13.0.0",
     "cryptography>=50.0.0; sys_platform == 'linux'",
 ]
