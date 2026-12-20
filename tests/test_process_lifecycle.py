@@ -1,4 +1,5 @@
 import os
+import signal
 import sys
 import tempfile
 import time
@@ -9,7 +10,7 @@ from threading import Event, Lock, Thread
 from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
 
-from prestic.prestic import Profile, ServiceHandler, task_status
+from prestic.prestic import Profile, ServiceHandler, _terminate_process_tree, task_status
 
 
 class ProcessLifecycleTests(unittest.TestCase):
@@ -255,6 +256,25 @@ class ProcessLifecycleTests(unittest.TestCase):
                     if worker.is_alive():
                         handler._cancel_active_process()
                         worker.join(timeout=5)
+
+    @unittest.skipUnless(os.name == "posix", "process-group checks require POSIX")
+    def test_group_permission_error_does_not_send_signal_to_reused_group(self):
+        process = Mock()
+        process.pid = 123
+        process.poll.return_value = None
+
+        with patch(
+            "prestic.prestic.os.killpg",
+            side_effect=[None, PermissionError()],
+        ) as kill_group:
+            _terminate_process_tree(process, grace_period=0.1)
+
+        self.assertEqual(
+            kill_group.call_args_list,
+            [call(123, signal.SIGTERM), call(123, 0)],
+        )
+        process.kill.assert_called_once()
+        process.wait.assert_called_once()
 
     def test_retry_and_timeout_defaults_are_safe_and_configurable(self):
         defaults = Profile("defaults", {"command": ["backup"]})
