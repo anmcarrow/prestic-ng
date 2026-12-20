@@ -242,6 +242,20 @@ release preparation and limitations, see the
 
 ## Changelog
 
+### 0.1.2
+
+- Tracks each task's active and completed result separately from the last
+  successful full backup; exposes backup freshness and machine-readable
+  `--status-json` output.
+- Adds configurable external success, partial, error, and stale notifications
+  through webhooks, SMTP, or sendmail.
+- Hardens scheduled-run handling across missed runs and daylight-saving
+  transitions, and validates configured required source paths, mountpoints,
+  and marker files before backup.
+- Retries recognized transient network failures with capped exponential
+  backoff; adds backup output-inactivity timeouts and process-tree cancellation
+  during service shutdown.
+
 ### 0.1.0
 
 - Published version 0.1.0 of the `prestic-ng` Python distribution to PyPI using
