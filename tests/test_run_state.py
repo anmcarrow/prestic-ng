@@ -26,14 +26,14 @@ class RunStateTests(unittest.TestCase):
                 encoding="utf-8",
             )
             (home / "status.ini").write_text(
-                "[documents]\nlast_run = 100\nexit_code = 0\n",
+                "[documents]\nlast_run = 1700000000\nexit_code = 0\n",
                 encoding="utf-8",
             )
 
             with patch("prestic.prestic.PROG_HOME", home):
                 handler = BaseHandler(config)
 
-            self.assertEqual(handler.tasks[0].last_run.timestamp(), 100)
+            self.assertEqual(handler.tasks[0].last_run.timestamp(), 1_700_000_000)
             self.assertFalse(handler.state.has_option("documents", "last_successful_backup"))
 
     def test_unfinished_run_is_recorded_as_interrupted_on_restart(self):

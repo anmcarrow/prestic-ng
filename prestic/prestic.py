@@ -620,29 +620,44 @@ def _process_group_is_running(pgid):
 
 def _terminate_process_tree(process, grace_period):
     if os.name == "posix":
+        group_signal_available = True
         try:
             os.killpg(process.pid, signal.SIGTERM)
         except ProcessLookupError:
-            pass
+            group_signal_available = False
         except PermissionError:
-            process.terminate()
+            group_signal_available = False
+            try:
+                process.terminate()
+            except ProcessLookupError:
+                pass
 
         deadline = time.monotonic() + grace_period
         while time.monotonic() < deadline:
             process.poll()
-            try:
-                os.killpg(process.pid, 0)
-            except ProcessLookupError:
-                break
-            except PermissionError:
+            if group_signal_available:
+                try:
+                    os.killpg(process.pid, 0)
+                except ProcessLookupError:
+                    group_signal_available = False
+                    break
+                except PermissionError:
+                    group_signal_available = False
+            elif process.poll() is not None:
                 break
             remaining = deadline - time.monotonic()
             if remaining > 0:
                 time.sleep(min(0.05, remaining))
-        try:
-            os.killpg(process.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
+        if group_signal_available:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+        if process.poll() is None:
+            try:
+                process.kill()
+            except ProcessLookupError:
+                pass
         process.wait()
         return
 
