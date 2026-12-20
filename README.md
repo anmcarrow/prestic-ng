@@ -171,3 +171,18 @@ release preparation and limitations, see the
 ## License
 
 [MIT](https://github.com/anmcarrow/prestic-ng/blob/dev/LICENSE).
+
+## Changelog
+
+### 0.1.0
+
+- Published version 0.1.0 of the `prestic-ng` Python distribution to PyPI using
+  GitHub OIDC; the release workflow validates and smoke-tests wheel and source
+  distributions before publishing.
+- Documents the feature baseline: inherited Restic profiles, scheduled backup
+  tasks, CLI passthrough, optional system-tray controls and a local interface
+  for browsing snapshots, downloading files and comparing snapshots.
+- Includes OS keyring, password-file and password-command integrations, plus
+  hardened local state, task logs, web output and download headers.
+- CI tests Linux, macOS and Windows on Python 3.12 and 3.13; Trivy scans the
+  locked dependency graph.

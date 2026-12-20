@@ -126,10 +126,10 @@ publish job receives `id-token: write`.
 
 To publish a release, review the release commit and artifacts, choose a new
 version in `pyproject.toml`, update and commit `uv.lock`, and push the matching
-tag, for example `v0.0.2`. PyPI filenames and versions are immutable. Check
+tag, for example `v0.1.1`. PyPI filenames and versions are immutable. Check
 that the package name is available and that the configured trusted publisher
-matches this repository, workflow and environment before triggering the first
-release. Do not add PyPI credentials to GitHub secrets or local project files.
+matches this repository, workflow and environment before a release. Do not add
+PyPI credentials to GitHub secrets or local project files.
 
 The project is MIT licensed; see
 [LICENSE](https://github.com/anmcarrow/prestic-ng/blob/dev/LICENSE).
