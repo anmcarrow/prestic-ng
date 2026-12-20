@@ -53,6 +53,24 @@ and reject redirects; webhook and SMTP credentials are fetched from the OS
 keyring. SMTP uses STARTTLS by default and rejects authenticated plaintext
 connections. A stale event is recorded once per stale period and is reset when
 the backup becomes fresh again.
+Schedule expressions are parsed strictly and calculated in local wall time;
+invalid schedules and cyclic inheritance fail during configuration loading.
+On DST fall-back, a repeated local time runs only at its first occurrence;
+nonexistent spring-forward times are skipped. A task may run once after a
+missed schedule when the scheduled time is within `missed-run-window` (default
+`24h`); older missed occurrences are skipped, not replayed. A value of `0`
+removes the age limit but still permits only one catch-up run per task.
+Deadlines are reevaluated against system timestamps, so forward clock changes
+apply the same missed-run window and a backward change does not replay an
+already handled local schedule occurrence.
+
+Schedule expressions are parsed strictly and calculated in local wall time;
+invalid schedules and cyclic inheritance fail during configuration loading.
+On DST fall-back, a repeated local time runs only at its first occurrence;
+nonexistent spring-forward times are skipped. A task may run once after a
+missed schedule when the scheduled time is within `missed-run-window` (default
+`24h`); older missed occurrences are skipped, not replayed. A value of `0`
+removes the age limit but still permits only one catch-up run per task.
 
 The data directory defaults to `~/.prestic`, or `%APPDATA%\prestic` on Windows
 when `APPDATA` is available. `-c` selects a configuration file, not a separate

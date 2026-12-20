@@ -53,6 +53,85 @@ PROG_NAME = "prestic"
 PROG_ICON_PATH = Path(__file__).parent / "icon.png"
 PROG_BUILD = "$Format:%h$"
 
+
+def _parse_schedule(schedule):
+    value = str(schedule).strip().lower()
+    if not value:
+        raise ValueError("schedule cannot be empty")
+
+    parts = value.replace(",", " ").split()
+    if "at" in parts:
+        at_index = parts.index("at")
+        if parts.count("at") != 1 or at_index == 0 or at_index != len(parts) - 2:
+            raise ValueError(f"invalid schedule {schedule!r}")
+        parts.remove("at")
+
+    frequencies = {"daily", "weekly", "monthly", "hourly"}
+    weekdays = {"mon": 0, "tue": 1, "wed": 2, "thu": 3, "fri": 4, "sat": 5, "sun": 6}
+    selected_frequencies = [part for part in parts if part in frequencies]
+    selected_weekdays = [weekdays[part] for part in parts if part in weekdays]
+    times = [part for part in parts if re.fullmatch(r"(?:\*|\d{1,2}):\d{1,2}", part)]
+    known = frequencies | set(weekdays) | set(times)
+    if len(selected_frequencies) > 1 or len(times) > 1 or any(part not in known for part in parts):
+        raise ValueError(f"invalid schedule {schedule!r}")
+
+    frequency = selected_frequencies[0] if selected_frequencies else None
+    has_weekdays = bool(selected_weekdays)
+    if frequency in {"daily", "monthly", "hourly"} and has_weekdays:
+        raise ValueError(f"schedule {schedule!r} combines incompatible selectors")
+    if frequency == "hourly" and times:
+        raise ValueError(f"schedule {schedule!r} cannot combine hourly with a time")
+
+    minute = 0
+    hour = 0 if not times else None
+    if times:
+        hour_text, minute_text = times[0].split(":")
+        minute = int(minute_text)
+        if minute > 59:
+            raise ValueError(f"invalid time in schedule {schedule!r}")
+        if hour_text != "*":
+            hour = int(hour_text)
+            if hour > 23:
+                raise ValueError(f"invalid time in schedule {schedule!r}")
+
+    if hour is None:
+        if frequency in {"daily", "weekly", "monthly"}:
+            raise ValueError(f"schedule {schedule!r} requires a fixed hour")
+        return {"kind": "hourly", "minute": minute, "weekdays": set(selected_weekdays)}
+
+    if frequency == "hourly":
+        return {"kind": "hourly", "minute": 0, "weekdays": set()}
+    if frequency == "weekly" or has_weekdays:
+        selected_weekdays = selected_weekdays or [0]
+        kind = "weekly"
+    elif frequency == "monthly":
+        kind = "monthly"
+    else:
+        kind = "daily"
+    return {
+        "kind": kind,
+        "hour": hour,
+        "minute": minute,
+        "weekdays": set(selected_weekdays),
+    }
+
+
+def _local_wall_timestamps(candidate):
+    timestamps = set()
+    for daylight_saving in (0, 1):
+        try:
+            timestamp = time.mktime((*candidate.timetuple()[:8], daylight_saving))
+            if datetime.fromtimestamp(timestamp) == candidate:
+                timestamps.add(timestamp)
+        except (OverflowError, OSError, ValueError):
+            continue
+    return sorted(timestamps)
+
+
+def _local_wall_time_exists(candidate):
+    return bool(_local_wall_timestamps(candidate))
+
+
 if sys.platform == "win32" and Path(os.getenv("APPDATA")).exists():
     PROG_HOME = Path(os.getenv("APPDATA")).joinpath(PROG_NAME)
 else:
@@ -73,6 +152,7 @@ class Profile:
         ("command", "list", None, []),
         ("args", "list", None, []),
         ("schedule", "str", None, None),
+        ("missed-run-window", "duration", None, None),
         ("stale-after", "duration", None, None),
         ("notifications", "bool", None, True),
         ("notification-events", "list", None, ["success", "partial", "error", "stale"]),
@@ -135,7 +215,12 @@ class Profile:
         else:  # if datatype == "str":
             self._properties[key] = str(value)
         if key == "schedule":
-            self.next_run = self.find_next_run()
+            try:
+                self.next_run = self.find_next_run()
+            except ValueError as error:
+                raise ValueError(
+                    f"invalid schedule for profile {self.name}: {error}"
+                ) from error
 
     def is_defined(self, key):
         return self._keymap.get(key, key) in self._properties
@@ -148,35 +233,39 @@ class Profile:
 
     def find_next_run(self, from_time=None):
         if self.schedule:
-            weekdays = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
-
-            from_time = (from_time or datetime.now()) + timedelta(minutes=1)
-            next_run = from_time.replace(hour=0, minute=0, second=0)
-
-            m_days = set(range(1, 32))
-            w_days = set()
-
-            for part in self.schedule.lower().replace(",", " ").split():
-                if part == "monthly":
-                    m_days = {1}
-                elif part == "weekly":
-                    w_days = {0}
-                elif part == "daily":
-                    w_days = {0, 1, 2, 3, 4, 5, 6}
-                elif part == "hourly":
-                    next_run = next_run.replace(hour=int(from_time.hour + 1), minute=int(0))
-                elif part[0:3] in weekdays:
-                    w_days.add(weekdays.index(part[0:3]))
-                elif len(part.split(":")) == 2:
-                    hour, minute = part.split(":")
-                    hour = from_time.hour + 1 if hour == "*" else int(hour)
-                    next_run = next_run.replace(hour=int(hour), minute=int(minute))
-
-            for i in range(from_time.weekday(), from_time.weekday() + 32):
-                if next_run.day in m_days and ((i % 7) in w_days or not w_days):
-                    if next_run >= from_time:
-                        return next_run
-                next_run += timedelta(days=1)
+            reference = from_time or datetime.now()
+            spec = _parse_schedule(self.schedule)
+            if spec["kind"] == "hourly":
+                candidate = reference.replace(
+                    minute=spec["minute"],
+                    second=0,
+                    microsecond=0,
+                )
+                if candidate <= reference:
+                    candidate += timedelta(hours=1)
+                for _ in range(24 * 8):
+                    if (
+                        (not spec["weekdays"] or candidate.weekday() in spec["weekdays"])
+                        and _local_wall_time_exists(candidate)
+                    ):
+                        return candidate
+                    candidate += timedelta(hours=1)
+            else:
+                for day_offset in range(366):
+                    current_date = reference.date() + timedelta(days=day_offset)
+                    if spec["kind"] == "weekly" and current_date.weekday() not in spec["weekdays"]:
+                        continue
+                    if spec["kind"] == "monthly" and current_date.day != 1:
+                        continue
+                    candidate = datetime(
+                        current_date.year,
+                        current_date.month,
+                        current_date.day,
+                        spec["hour"],
+                        spec["minute"],
+                    )
+                    if candidate > reference and _local_wall_time_exists(candidate):
+                        return candidate
 
         return None
 
@@ -498,6 +587,24 @@ def task_status(task, state, now=None):
     }
 
 
+def _is_scheduled_run_within_window(task, scheduled_for, now):
+    timestamps = _local_wall_timestamps(scheduled_for)
+    if not timestamps:
+        return False
+    scheduled_timestamp = timestamps[0]
+    now_timestamp = float(now)
+    if now_timestamp < scheduled_timestamp:
+        return False
+    window = task["missed-run-window"]
+    if window is None and not task.is_defined("missed-run-window"):
+        window = 24 * 60 * 60
+    return window is None or now_timestamp - scheduled_timestamp <= window
+
+
+def _reschedule_after_scheduled_run(task, scheduled_for, now):
+    task.next_run = task.find_next_run(max(now, scheduled_for))
+
+
 def _format_status_time(timestamp, now):
     if timestamp is None:
         return "never"
@@ -552,28 +659,23 @@ class BaseHandler:
         }
         WebRequestHandler.profiles = self.profiles # Temp hack :()
 
-        # Process profile inheritance
-        inherits = True
-        while inherits:
-            inherits = False
-            for name, profile in self.profiles.items():
-                if not profile["inherit"]:
-                    continue
-
-                inherits = True
-
+        def resolve_inheritance(name, ancestors=()):
+            if name in ancestors:
+                chain = " -> ".join((*ancestors, name))
+                raise ValueError(f"cyclic profile inheritance: {chain}")
+            profile = self.profiles[name]
+            while profile["inherit"]:
                 parent_name = profile["inherit"][0]
-                parent = self.profiles.get(parent_name)
-
-                if not parent:
-                    exit(f"[error] profile {name} inherits non-existing parent {parent_name}")
-                elif parent_name == profile.name:
-                    exit(f"[error] profile {name} cannot inherit from itself")
-                elif parent["inherit"]:
-                    continue
-
-                profile.inherit(parent)
+                if parent_name not in self.profiles:
+                    raise ValueError(
+                        f"profile {name} inherits non-existing parent {parent_name}"
+                    )
+                resolve_inheritance(parent_name, (*ancestors, name))
+                profile.inherit(self.profiles[parent_name])
                 profile["inherit"].pop(0)
+
+        for name in self.profiles:
+            resolve_inheritance(name)
 
         self.tasks = [t for t in self.profiles.values() if t.command and t.repository]
         self.state = status
@@ -602,13 +704,6 @@ class BaseHandler:
                         task.set_last_run(datetime.fromtimestamp(float(last_run)))
                     except (OverflowError, OSError, ValueError):
                         logging.warning("Ignoring invalid last-run timestamp for task %s", task.name)
-                    else:
-                        # Do not try to catch up if the task was supposed to run less than one day ago
-                        # and is supposed to run again today.
-                        if task.next_run and task.next_run > datetime.now() - timedelta(days=1):
-                            next_run = task.find_next_run()
-                            if next_run and next_run < datetime.now() + timedelta(hours=12):
-                                task.next_run = next_run
 
             if state_values:
                 self.save_state(task.name, state_values, False)
@@ -892,8 +987,6 @@ class ServiceHandler(BaseHandler):
             logging.error(f"Error while pruning logs for task {task.name}: {e}")
 
     def proc_scheduler(self):
-        # TO DO: Handle missed tasks more gracefully (ie computer sleep). We shouldn't run a
-        # missed task if its next schedule is soon anyway (like we do in load_config)
         logging.info("scheduler running with %d tasks" % len(self.tasks))
         for task in self.tasks:
             logging.info(f"    > {task.name} will next run {time_diff(task.next_run)}")
@@ -905,8 +998,12 @@ class ServiceHandler(BaseHandler):
                 for task in self.tasks:
                     if not task.next_run:
                         continue
-                    elif task.next_run <= datetime.now():
-                        self.run_task(task)
+                    scheduled_timestamps = _local_wall_timestamps(task.next_run)
+                    if not scheduled_timestamps:
+                        task.next_run = task.find_next_run(datetime.now())
+                        continue
+                    if scheduled_timestamps[0] <= time.time():
+                        self.run_scheduled_task(task)
                     if not next_task:
                         next_task = task
                     elif task.next_run and next_task.next_run and task.next_run < next_task.next_run:
@@ -915,7 +1012,8 @@ class ServiceHandler(BaseHandler):
                 self.check_stale_tasks()
 
                 if next_task:
-                    sleep_time = max(0, (next_task.next_run - datetime.now()).total_seconds())
+                    next_timestamp = _local_wall_timestamps(next_task.next_run)[0]
+                    sleep_time = max(0, next_timestamp - time.time())
                     self.set_status(f"{next_task.name} will run {time_diff(next_task.next_run)}")
                 else:
                     self.set_status(f"no scheduled task")
@@ -932,6 +1030,24 @@ class ServiceHandler(BaseHandler):
                 # raise e
 
             time.sleep(min(sleep_time, 10))
+
+    def run_scheduled_task(self, task):
+        scheduled_for = task.next_run
+        now = time.time()
+        if not scheduled_for or not _is_scheduled_run_within_window(task, scheduled_for, now):
+            if scheduled_for:
+                logging.info(
+                    "Skipping overdue task %s; scheduled for %s and outside its run window",
+                    task.name,
+                    scheduled_for.isoformat(),
+                )
+                task.next_run = task.find_next_run(datetime.now())
+            return
+
+        try:
+            self.run_task(task)
+        finally:
+            _reschedule_after_scheduled_run(task, scheduled_for, datetime.now())
 
     def check_stale_tasks(self):
         now = time.time()
@@ -1695,7 +1811,7 @@ def parse_duration(duration):
         return None
     match = re.fullmatch(r"\s*(\d+)\s*([a-zA-Z]*)\s*", str(duration))
     if not match:
-        raise ValueError("stale-after must be a non-negative duration")
+        raise ValueError("value must be a non-negative duration")
     units = {
         "": 1,
         "s": 1,
@@ -1720,7 +1836,7 @@ def parse_duration(duration):
     value, unit = match.groups()
     unit = unit.lower()
     if unit not in units:
-        raise ValueError("stale-after units must be seconds, minutes, hours, days or weeks")
+        raise ValueError("unsupported duration unit; use seconds, minutes, hours, days or weeks")
     value = int(value)
     if value == 0:
         return None

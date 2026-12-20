@@ -76,7 +76,9 @@ Other supported settings include `password`, `password-command`,
 `password-keyring`, `executable`, `notifications`, `verbose`, `option`,
 `cache-dir`, `limit-upload`, `limit-download`, `webui-timeout`, and
 `stale-after`. Set `stale-after` to a duration such as `7d` or `12h` to mark a
-backup stale; it is disabled when omitted or set to `0`.
+backup stale; it is disabled when omitted or set to `0`. `missed-run-window`
+controls how long an overdue scheduled run remains eligible; it defaults to
+`24h`, and `0` allows a single catch-up run regardless of age.
 `notifications` controls desktop notifications. External notification events
 are selected with `notification-events` (`success`, `partial`, `error`, and
 `stale`); webhook, SMTP, and sendmail destinations are configured separately.
@@ -110,9 +112,12 @@ Store keyring entries with `prestic --keyring set backup-webhook-token` and
 delivery failures are logged without exposing message contents or credentials.
 
 Schedules include `daily at 02:00`, `weekly at 02:00`, `monthly at 02:00`,
-`mon,tue at 02:00`, and `hourly`. The scheduler runs while the service is
-running. Missed-run handling and some hour-boundary cases are limited; verify
-the next run shown in the tray for your schedule.
+`mon,tue at 02:00`, and `hourly`. Invalid expressions fail during config load.
+Schedules use local wall-clock time: repeated times during the autumn DST
+transition run once at their first occurrence, while nonexistent spring
+transition times are skipped. After sleep or downtime, each task runs at most
+once if its scheduled time is within `missed-run-window`; older missed runs are
+skipped rather than replayed. The scheduler runs while the service is running.
 
 ## Usage
 
