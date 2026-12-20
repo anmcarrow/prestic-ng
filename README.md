@@ -140,6 +140,13 @@ Linked status and log files are written through the link and their target file
 permissions are restricted. Hard-linked status and log files are rejected on
 POSIX. On Windows, access depends on ACLs.
 
+The status file keeps an active run, the latest completed run and the last
+successful full backup separately. A Restic backup exit code of 3 is recorded
+as partial; checks, other commands and `backup --dry-run` do not advance the
+successful-backup timestamp. If startup finds a leftover running marker, it
+records the run as interrupted and clears the saved PID without signaling that
+process.
+
 Task logs may contain complete Restic output, including sensitive data. Protect
 them and their backups accordingly. If a private log cannot be opened or
 written, Restic output is not redirected to desktop notifications or ordinary

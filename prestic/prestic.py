@@ -12,6 +12,8 @@ import json
 import html
 import urllib.parse
 import re
+import signal
+import tempfile
 from argparse import ArgumentParser
 from configparser import ConfigParser
 from copy import deepcopy
@@ -260,6 +262,91 @@ def _open_private_text(path, *, encoding=None, errors=None):
         raise
 
 
+def _atomic_write_private_text(path, text):
+    path = Path(path)
+    if path.is_symlink():
+        path = path.resolve()
+
+    if path.exists():
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        fd = os.open(path, flags)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode):
+                raise OSError("Private file is not a regular file")
+            if os.name == "posix":
+                if info.st_nlink != 1:
+                    raise OSError("Private file has multiple hard links")
+                os.fchmod(fd, 0o600)
+        finally:
+            os.close(fd)
+
+    fd, temporary_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    temporary_path = Path(temporary_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as file:
+            file.write(text)
+            file.flush()
+            os.fsync(file.fileno())
+        os.replace(temporary_path, path)
+        temporary_path = None
+        if os.name == "posix":
+            directory_fd = os.open(
+                path.parent,
+                os.O_RDONLY | getattr(os, "O_DIRECTORY", 0),
+            )
+            try:
+                os.fsync(directory_fd)
+            finally:
+                os.close(directory_fd)
+    finally:
+        if temporary_path is not None:
+            try:
+                temporary_path.unlink()
+            except FileNotFoundError:
+                pass
+
+
+def _is_backup_task(task):
+    return "backup" in (getattr(task, "command", []) or [])
+
+
+def _has_dry_run(task):
+    arguments = [
+        *(getattr(task, "command", []) or []),
+        *(getattr(task, "args", []) or []),
+    ]
+    dry_run_flag = getattr(task, "_properties", {}).get("flag.dry-run")
+    if str(dry_run_flag).lower() in {"1", "true", "yes", "on"}:
+        return True
+    return any(
+        argument == "--dry-run"
+        or argument.partition("=")[0] == "--dry-run"
+        and argument.partition("=")[2].lower() in {"1", "true", "yes", "on"}
+        for argument in arguments
+    )
+
+
+def _classify_task_result(task, return_code, *, process_started=True):
+    if not process_started:
+        return "failed"
+    if return_code in (-signal.SIGINT, 128 + signal.SIGINT, 0xC000013A):
+        return "cancelled"
+    if return_code is None or return_code < 0:
+        return "interrupted"
+    if _is_backup_task(task) and return_code == 3:
+        return "partial"
+    if return_code != 0:
+        return "failed"
+    if _is_backup_task(task) and _has_dry_run(task):
+        return "dry_run"
+    return "success"
+
+
+def _is_successful_backup(task, status):
+    return _is_backup_task(task) and status == "success"
+
+
 class BaseHandler:
     def __init__(self, config_file=None):
         self.config_file = Path(config_file) if config_file else Path(PROG_HOME, "config.ini")
@@ -314,26 +401,53 @@ class BaseHandler:
         self.state = status
 
         # Setup task status
+        interrupted_tasks = False
         for task in self.tasks:
-            try:
-                self.save_state(task.name, {"started": 0, "pid": 0}, False)
-                task.set_last_run(datetime.fromtimestamp(status[task.name].getfloat("last_run")))
-                # Do not try to catch up if the task was supposed to run less than one day ago
-                # and is supposed to run again today
-                if task.next_run > datetime.now() - timedelta(
-                    days=1
-                ) and task.find_next_run() < datetime.now() + timedelta(hours=12):
-                    task.next_run = task.find_next_run()
-            except:
-                pass
+            section = status[task.name] if status.has_section(task.name) else None
+            started = section.getfloat("started", fallback=0) if section else 0
+            state_values = {"started": 0, "pid": 0}
+            if section:
+                if started > 0:
+                    now = time.time()
+                    state_values.update(
+                        {
+                            "last_run_started": started,
+                            "last_run_status": "interrupted",
+                            "last_run_finished": now,
+                            "last_run_duration": max(0, now - started),
+                        }
+                    )
+                    interrupted_tasks = True
+                last_run = section.get("last_run", fallback=None)
+                if last_run:
+                    try:
+                        task.set_last_run(datetime.fromtimestamp(float(last_run)))
+                    except (OverflowError, OSError, ValueError):
+                        logging.warning("Ignoring invalid last-run timestamp for task %s", task.name)
+                    else:
+                        # Do not try to catch up if the task was supposed to run less than one day ago
+                        # and is supposed to run again today.
+                        if task.next_run and task.next_run > datetime.now() - timedelta(days=1):
+                            next_run = task.find_next_run()
+                            if next_run and next_run < datetime.now() + timedelta(hours=12):
+                                task.next_run = next_run
+
+            self.save_state(task.name, state_values, False)
+
+        if interrupted_tasks:
+            self._write_state()
 
     def save_state(self, section, values, write=True):
         if not self.state.has_section(section):
             self.state.add_section(section)
         self.state[section].update({k: str(v) for k, v in values.items()})
         if write:
-            with _open_private_text(Path(PROG_HOME, "status.ini")) as fp:
-                self.state.write(fp)
+            self._write_state()
+
+    def _write_state(self):
+        state = StringIO()
+        self.state.write(state)
+        _atomic_write_private_text(Path(PROG_HOME, "status.ini"), state.getvalue())
 
     def dump_profiles(self):
         print(f"\nAvailable profiles:")
@@ -470,12 +584,24 @@ class ServiceHandler(BaseHandler):
             log_file = Path("-")
             log_fd = None
 
-        if "backup" in task.command:  # and task.verbose < 2:
+        if _is_backup_task(task):  # and task.verbose < 2:
             log_filter = re.compile(r"^unchanged\\s/")
         else:
             log_filter = None
 
-        self.save_state(task.name, {"started": time.time(), "log_file": log_file.name})
+        started_at = time.time()
+        self.save_state(
+            task.name,
+            {
+                "started": started_at,
+                "pid": 0,
+                "last_run_started": started_at,
+                "last_run_finished": 0,
+                "last_run_duration": 0,
+                "last_run_status": "running",
+                "log_file": log_file.name,
+            },
+        )
         self.set_status(f"running task {task.name}", True)
         if task["notifications"]:
             self.notify(f"Running task {task.name}")
@@ -507,7 +633,7 @@ class ServiceHandler(BaseHandler):
                 if self.gui:
                     self.gui.icon = Image.open(PROG_ICON_PATH).convert("RGBA")
                     self.gui.update_menu()
-                return None, -1
+                return None, -1, False
             last_line = None
 
             self.save_state(task.name, {"pid": proc.pid})
@@ -529,16 +655,17 @@ class ServiceHandler(BaseHandler):
                 self.gui.icon = Image.open(PROG_ICON_PATH).convert("RGBA")
                 self.gui.update_menu()
 
-            return last_line, ret
+            return last_line, ret, True
 
-        last_line, ret = try_run()
+        last_line, ret, process_started = try_run()
 
         # This naive method could be a problem, we should check the lock time ourselves
         # see https://github.com/restic/restic/pull/2391
         if ret == 1 and last_line and "remove stale locks" in last_line:
             logging.warning("task failed because of a stale lock. attempting unlock...")
-            if try_run(["unlock"])[1] == 0:
-                last_line, ret = try_run()
+            _unlock_line, unlock_ret, _unlock_started = try_run(["unlock"])
+            if unlock_ret == 0:
+                last_line, ret, process_started = try_run()
 
         task.set_last_run()
         if log_fd:
@@ -548,17 +675,37 @@ class ServiceHandler(BaseHandler):
                 logging.warning("Could not finish private task log")
                 log_fd = None
 
+        run_status = _classify_task_result(task, ret, process_started=process_started)
+        finished_at = time.time()
         if ret == 0:
             status_txt = f"task {task.name} finished successfully."
             self.prune_old_logs(task)
-        elif ret == 3 and "backup" in task.command:
+        elif run_status == "partial":
             status_txt = f"task {task.name} finished with some warnings..."
+        elif run_status == "cancelled":
+            status_txt = f"task {task.name} was cancelled."
+        elif run_status == "interrupted":
+            status_txt = f"task {task.name} was interrupted."
         else:
             status_txt = f"task {task.name} FAILED with exit code: {ret} !"
             if log_file.exists():
                 logging.error(f"Check log file: {log_file}")
 
-        self.save_state(task.name, {"last_run": time.time(), "exit_code": ret, "pid": 0})
+        state_values = {
+            "started": 0,
+            "pid": 0,
+            "last_run": finished_at,
+            "exit_code": ret,
+            "last_run_finished": finished_at,
+            "last_run_duration": max(0, finished_at - started_at),
+            "last_run_status": run_status,
+            "last_completed_status": run_status,
+            "last_completed_exit_code": ret,
+            "last_completed_duration": max(0, finished_at - started_at),
+        }
+        if _is_successful_backup(task, run_status):
+            state_values["last_successful_backup"] = finished_at
+        self.save_state(task.name, state_values)
         self.set_status(status_txt)
         if task["notifications"] and ret == 0:
             self.notify(status_txt)

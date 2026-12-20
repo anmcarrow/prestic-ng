@@ -30,9 +30,16 @@ The scheduler keeps task status in `status.ini` and captures Restic stdout and
 stderr in per-task logs. It records the actual exit code, treats Restic backup
 exit code 3 as a warning, and retries a failed task after an automatic
 `restic unlock` only when the existing stale-lock message condition is met.
-It does not maintain a separate last-success history. Old task logs may be
-removed after a successful task when `prune-logs-after` is configured; this
-is unrelated to Restic snapshot retention.
+The status file keeps active, completed and last-successful-backup state
+separate. Only a completed full backup with exit code 0 advances the
+last-successful-backup timestamp; exit code 3 is partial, and checks, other
+commands and `backup --dry-run` do not advance it. Existing `last_run` values
+remain readable and are not assumed to be successful backups. State updates
+use a private temporary file and atomic replacement. A leftover active marker
+on startup is recorded as interrupted; PRestic clears its saved PID but does
+not signal a possibly still-running process. Old task logs may be removed
+after a successful task when `prune-logs-after` is configured; this is
+unrelated to Restic snapshot retention.
 
 The data directory defaults to `~/.prestic`, or `%APPDATA%\prestic` on Windows
 when `APPDATA` is available. `-c` selects a configuration file, not a separate
