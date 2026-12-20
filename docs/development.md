@@ -45,6 +45,14 @@ unrelated to Restic snapshot retention.
 last successful backup, and freshness. The Web UI and tray menu show the same
 status. `stale-after` accepts seconds or `s`, `m`, `h`, `d`, and `w` units;
 freshness classification is disabled unless a task configures a threshold.
+`prestic --status-json` emits the same task information as JSON for external
+monitoring. External notifications can be sent for configured `success`,
+`partial`, `error`, and `stale` events using HTTP(S) webhooks, SMTP, or a
+configured sendmail executable. Webhooks use urllib's system proxy settings
+and reject redirects; webhook and SMTP credentials are fetched from the OS
+keyring. SMTP uses STARTTLS by default and rejects authenticated plaintext
+connections. A stale event is recorded once per stale period and is reset when
+the backup becomes fresh again.
 
 The data directory defaults to `~/.prestic`, or `%APPDATA%\prestic` on Windows
 when `APPDATA` is available. `-c` selects a configuration file, not a separate

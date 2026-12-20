@@ -15,11 +15,16 @@ import re
 import signal
 import tempfile
 import errno
+import smtplib
+import ssl
+import subprocess
 from argparse import ArgumentParser
 from configparser import ConfigParser
 from copy import deepcopy
 from datetime import datetime, timedelta
+from email.message import EmailMessage
 from getpass import getpass
+from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler
 from io import StringIO, BytesIO
 from math import floor, ceil, isfinite
@@ -28,7 +33,8 @@ from queue import Empty, Full, Queue
 from subprocess import Popen, PIPE, STDOUT
 from socketserver import TCPServer
 from threading import Event, Thread
-import subprocess
+from urllib.error import URLError
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 try:
     from base64 import b64decode
@@ -69,6 +75,19 @@ class Profile:
         ("schedule", "str", None, None),
         ("stale-after", "duration", None, None),
         ("notifications", "bool", None, True),
+        ("notification-events", "list", None, ["success", "partial", "error", "stale"]),
+        ("notification-email-from", "str", None, None),
+        ("notification-email-to", "list", None, []),
+        ("sendmail-command", "list", None, []),
+        ("smtp-host", "str", None, None),
+        ("smtp-port", "int", None, 587),
+        ("smtp-starttls", "bool", None, True),
+        ("smtp-ssl", "bool", None, False),
+        ("smtp-username", "str", None, None),
+        ("smtp-password-keyring", "str", None, None),
+        ("webhook-url", "str", None, None),
+        ("webhook-keyring", "str", None, None),
+        ("notification-timeout", "int", None, 10),
         ("wait-for-lock", "str", None, None),
         ("webui-timeout", "str", None, "1800"),
         ("cpu-priority", "str", None, None),
@@ -111,6 +130,8 @@ class Profile:
             self._properties[key] = int(value) if str(value).isnumeric() else (parse_size(value) / 1024)
         elif datatype == "duration":
             self._properties[key] = parse_duration(value)
+        elif datatype == "int":
+            self._properties[key] = int(value)
         else:  # if datatype == "str":
             self._properties[key] = str(value)
         if key == "schedule":
@@ -472,6 +493,7 @@ def task_status(task, state, now=None):
         "active_duration": active_duration,
         "successful_backup_at": successful_backup_at,
         "backup_age": age,
+        "stale_after": stale_after,
         "freshness": freshness,
     }
 
@@ -494,6 +516,11 @@ def _format_duration(seconds):
     if minutes:
         return f"{minutes}m {seconds}s"
     return f"{seconds}s"
+
+
+class _NoRedirectHandler(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, new_url):
+        return None
 
 
 class BaseHandler:
@@ -608,15 +635,35 @@ class BaseHandler:
             if profile.repository:
                 print(f"    > {name} ({profile.description})")
 
-    def dump_status(self):
+    def dump_status(self, as_json=False):
         now = time.time()
+        statuses = [task_status(task, self.state, now) for task in self.tasks]
+        results = []
+        for task, status in zip(self.tasks, statuses):
+            results.append(
+                {
+                    "task": task.name,
+                    "activity": status["activity"],
+                    "last_attempt_status": status["attempt_status"],
+                    "last_completed_status": status["completed_status"],
+                    "last_completed_at": status["completed_at"],
+                    "last_completed_duration_seconds": status["completed_duration"],
+                    "last_successful_backup_at": status["successful_backup_at"],
+                    "backup_age_seconds": status["backup_age"],
+                    "stale_after_seconds": status["stale_after"],
+                    "freshness": status["freshness"],
+                }
+            )
+        if as_json:
+            print(json.dumps({"tasks": results}, ensure_ascii=False, indent=2))
+            return
         if not self.tasks:
             print("No backup tasks configured.")
             return
-        for task in self.tasks:
-            status = task_status(task, self.state, now)
+        for task, status in zip(self.tasks, statuses):
             active = (
-                f"{status['activity']} for {_format_duration(status['active_duration'])}"
+                f"{status['activity']} for "
+                f"{_format_duration(status['active_duration'])}"
                 if status["activity"] in {"running", "starting"}
                 else status["attempt_status"]
             )
@@ -666,6 +713,151 @@ class ServiceHandler(BaseHandler):
                 time.sleep(5)  # 0.5s needed for stability, rest to give time for reading
         except Exception as e:
             logging.warning(f"Notification failed: {e}")
+
+    def send_external_notifications(self, task, event, message):
+        events = task["notification-events"]
+        if not isinstance(events, list) or event not in events:
+            return
+
+        timeout = task["notification-timeout"]
+        if timeout <= 0:
+            logging.warning("Notification timeout must be greater than zero for task %s", task.name)
+            return
+
+        payload = {
+            "event": event,
+            "task": task.name,
+            "message": message,
+            "timestamp": datetime.now().astimezone().isoformat(),
+            "last_successful_backup": None,
+        }
+        if self.state.has_section(task.name):
+            payload["last_successful_backup"] = self.state[task.name].get(
+                "last_successful_backup"
+            )
+        body = json.dumps(payload, ensure_ascii=False)
+
+        if task["webhook-url"]:
+            try:
+                url = urllib.parse.urlsplit(task["webhook-url"])
+                if url.scheme not in {"http", "https"} or not url.netloc:
+                    raise ValueError("webhook URL must use HTTP or HTTPS")
+                headers = {"Content-Type": "application/json", "User-Agent": "prestic-ng"}
+                if task["webhook-keyring"]:
+                    if not keyring:
+                        raise RuntimeError("keyring is unavailable")
+                    try:
+                        token = keyring.get_password(PROG_NAME, task["webhook-keyring"])
+                    except Exception as error:
+                        raise RuntimeError(
+                            f"webhook keyring lookup failed ({type(error).__name__})"
+                        ) from None
+                    if not token:
+                        raise RuntimeError("webhook keyring entry is unavailable")
+                    headers["Authorization"] = f"Bearer {token}"
+                request = Request(
+                    url.geturl(),
+                    data=body.encode("utf-8"),
+                    headers=headers,
+                    method="POST",
+                )
+                opener = build_opener(_NoRedirectHandler)
+                with opener.open(request, timeout=timeout) as response:
+                    if not 200 <= response.status < 300:
+                        raise RuntimeError(f"webhook returned HTTP {response.status}")
+            except (OSError, HTTPException, URLError, ValueError, RuntimeError) as error:
+                logging.warning(
+                    "Webhook notification failed for task %s (%s)",
+                    task.name,
+                    type(error).__name__,
+                )
+
+        recipients = task["notification-email-to"]
+        sender = task["notification-email-from"]
+        if not (recipients or task["sendmail-command"] or task["smtp-host"]):
+            return
+        if not recipients or not sender:
+            logging.warning("Email notification needs sender and recipients for task %s", task.name)
+            return
+
+        try:
+            email = EmailMessage()
+            email["From"] = sender
+            email["To"] = ", ".join(recipients)
+            email["Subject"] = f"[prestic] {event}: {task.name}"
+            email.set_content(body)
+        except (TypeError, ValueError) as error:
+            logging.warning(
+                "Email notification configuration is invalid for task %s (%s)",
+                task.name,
+                type(error).__name__,
+            )
+            return
+
+        if task["smtp-host"]:
+            try:
+                if task["smtp-ssl"] and task["smtp-starttls"]:
+                    raise ValueError("smtp-ssl and smtp-starttls cannot both be enabled")
+                if (
+                    task["smtp-username"]
+                    and not task["smtp-ssl"]
+                    and not task["smtp-starttls"]
+                ):
+                    raise ValueError("SMTP authentication requires TLS")
+                context = ssl.create_default_context()
+                client_type = smtplib.SMTP_SSL if task["smtp-ssl"] else smtplib.SMTP
+                with client_type(
+                    task["smtp-host"],
+                    task["smtp-port"],
+                    timeout=timeout,
+                    **({"context": context} if task["smtp-ssl"] else {}),
+                ) as client:
+                    if task["smtp-starttls"]:
+                        client.starttls(context=context)
+                    if task["smtp-username"]:
+                        if not keyring:
+                            raise RuntimeError("keyring is unavailable")
+                        try:
+                            password = keyring.get_password(
+                                PROG_NAME,
+                                task["smtp-password-keyring"],
+                            )
+                        except Exception as error:
+                            raise RuntimeError(
+                                f"SMTP keyring lookup failed ({type(error).__name__})"
+                            ) from None
+                        if not password:
+                            raise RuntimeError("SMTP password keyring entry is unavailable")
+                        client.login(task["smtp-username"], password)
+                    client.send_message(email)
+            except (OSError, smtplib.SMTPException, ValueError, RuntimeError) as error:
+                logging.warning(
+                    "SMTP notification failed for task %s (%s)",
+                    task.name,
+                    type(error).__name__,
+                )
+
+        if task["sendmail-command"]:
+            try:
+                command = list(task["sendmail-command"])
+                if "-t" not in command:
+                    command.append("-t")
+                result = subprocess.run(
+                    command,
+                    input=email.as_bytes(),
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=timeout,
+                    check=False,
+                )
+                if result.returncode:
+                    raise RuntimeError(f"sendmail exited with code {result.returncode}")
+            except (OSError, subprocess.SubprocessError, ValueError, RuntimeError) as error:
+                logging.warning(
+                    "Sendmail notification failed for task %s (%s)",
+                    task.name,
+                    type(error).__name__,
+                )
 
     def prune_old_logs(self, task):
         """Delete logs related to the task that are older than the prune-logs-after parameter."""
@@ -720,6 +912,8 @@ class ServiceHandler(BaseHandler):
                     elif task.next_run and next_task.next_run and task.next_run < next_task.next_run:
                         next_task = task
 
+                self.check_stale_tasks()
+
                 if next_task:
                     sleep_time = max(0, (next_task.next_run - datetime.now()).total_seconds())
                     self.set_status(f"{next_task.name} will run {time_diff(next_task.next_run)}")
@@ -738,6 +932,32 @@ class ServiceHandler(BaseHandler):
                 # raise e
 
             time.sleep(min(sleep_time, 10))
+
+    def check_stale_tasks(self):
+        now = time.time()
+        for task in self.tasks:
+            status = task_status(task, self.state, now)
+            notified = (
+                self.state.get(task.name, "stale_notified", fallback="")
+                if self.state.has_section(task.name)
+                else ""
+            )
+            if status["freshness"] == "stale" and status["activity"] not in {
+                "running",
+                "starting",
+            }:
+                if notified or "stale" not in task["notification-events"]:
+                    continue
+                message = (
+                    f"Task {task.name} has a stale backup; last successful backup "
+                    f"{_format_status_time(status['successful_backup_at'], now)}."
+                )
+                if task["notifications"]:
+                    self.notify(message, "Backup is stale")
+                self.send_external_notifications(task, "stale", message)
+                self.save_state(task.name, {"stale_notified": now})
+            elif status["freshness"] != "stale" and notified:
+                self.save_state(task.name, {"stale_notified": ""})
 
     def proc_webui(self):
         time.sleep(1)  # Wait for the gui to come up so we can show errors
@@ -885,8 +1105,19 @@ class ServiceHandler(BaseHandler):
         }
         if _is_successful_backup(task, run_status):
             state_values["last_successful_backup"] = finished_at
+            state_values["stale_notified"] = ""
         self.save_state(task.name, state_values)
         self.set_status(status_txt)
+        if run_status == "partial":
+            event = "partial"
+        elif run_status != "success":
+            event = "error"
+        elif _is_successful_backup(task, run_status):
+            event = "success"
+        else:
+            event = None
+        if event:
+            self.send_external_notifications(task, event, status_txt)
         if task["notifications"] and ret == 0:
             self.notify(status_txt)
         if task["notifications"] and ret != 0:
@@ -1501,6 +1732,7 @@ def main(argv=None):
     parser.add_argument("-c", "--config", default=None, help="config file")
     parser.add_argument("-p", "--profile", default="default", help="profile to use")
     parser.add_argument("--status", action="store_true", help="show task status and backup freshness")
+    parser.add_argument("--status-json", action="store_true", help="emit task status as JSON")
     parser.add_argument("--service", const=True, action="store_const", help="start service")
     parser.add_argument("--keyring", const=True, action="store_const", help="keyring management")
     parser.add_argument("command", nargs="*", help="restic command to run...")
@@ -1508,9 +1740,9 @@ def main(argv=None):
 
     logging.basicConfig(format="[%(levelname)s] %(message)s", level=logging.INFO)
 
-    if args.status:
+    if args.status or args.status_json:
         handler = BaseHandler(args.config)
-        handler.dump_status()
+        handler.dump_status(as_json=args.status_json)
         return
     if args.service:
         handler = ServiceHandler(args.config)

@@ -1,4 +1,5 @@
 import io
+import json
 import os
 import tempfile
 import unittest
@@ -117,6 +118,15 @@ class FreshnessTests(unittest.TestCase):
             state.read(status_file)
             self.assertEqual(state["backup"]["started"], "150")
             self.assertEqual(state["backup"]["pid"], str(os.getpid()))
+
+            output = io.StringIO()
+            with patch("prestic.prestic.PROG_HOME", home), patch("sys.stdout", output):
+                main(["--config", str(config), "--status-json"])
+
+            status = json.loads(output.getvalue())
+            self.assertEqual(status["tasks"][0]["task"], "backup")
+            self.assertEqual(status["tasks"][0]["activity"], "running")
+            self.assertEqual(status["tasks"][0]["freshness"], "stale")
 
     def test_web_home_renders_live_status_and_escapes_dynamic_text(self):
         handler = WebRequestHandler.__new__(WebRequestHandler)

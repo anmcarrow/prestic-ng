@@ -77,9 +77,37 @@ Other supported settings include `password`, `password-command`,
 `cache-dir`, `limit-upload`, `limit-download`, `webui-timeout`, and
 `stale-after`. Set `stale-after` to a duration such as `7d` or `12h` to mark a
 backup stale; it is disabled when omitted or set to `0`.
+`notifications` controls desktop notifications. External notification events
+are selected with `notification-events` (`success`, `partial`, `error`, and
+`stale`); webhook, SMTP, and sendmail destinations are configured separately.
+Webhook requests use the system-configured HTTP proxy, accept HTTP or HTTPS
+URLs, and do not follow redirects. SMTP uses STARTTLS by default; SMTP
+authentication requires TLS. Passwords and webhook bearer tokens are read from
+the system keyring, not the profile file.
+For implicit-TLS SMTP, set `smtp-ssl = true` and
+`smtp-starttls = false`.
 `cpu-priority` is applied on Windows. The currently declared `io-priority`
 and `wait-for-lock` settings do not have an implementation; use appropriate
 Restic arguments where applicable.
+
+For example, configure a webhook and an authenticated SMTP destination with:
+
+```ini
+[documents]
+notification-events = success partial error stale
+webhook-url = https://hooks.example.test/backup
+webhook-keyring = backup-webhook-token
+notification-email-from = prestic@example.test
+notification-email-to = ops@example.test
+smtp-host = mail.example.test
+smtp-username = prestic
+smtp-password-keyring = backup-smtp-password
+```
+
+Store keyring entries with `prestic --keyring set backup-webhook-token` and
+`prestic --keyring set backup-smtp-password`. Alternatively, configure
+`sendmail-command` as an argument list and omit the SMTP settings. Notification
+delivery failures are logged without exposing message contents or credentials.
 
 Schedules include `daily at 02:00`, `weekly at 02:00`, `monthly at 02:00`,
 `mon,tue at 02:00`, and `hourly`. The scheduler runs while the service is
@@ -104,6 +132,9 @@ prestic-gui
 
 # Show task status and backup freshness without starting the service
 prestic --status
+
+# Emit the same status in machine-readable JSON
+prestic --status-json
 ```
 
 The `--` separator lets Restic options pass through the PRestic argument
