@@ -14,6 +14,7 @@ import urllib.parse
 import re
 import signal
 import tempfile
+import errno
 from argparse import ArgumentParser
 from configparser import ConfigParser
 from copy import deepcopy
@@ -21,7 +22,7 @@ from datetime import datetime, timedelta
 from getpass import getpass
 from http.server import BaseHTTPRequestHandler
 from io import StringIO, BytesIO
-from math import floor, ceil
+from math import floor, ceil, isfinite
 from pathlib import Path, PurePosixPath
 from queue import Empty, Full, Queue
 from subprocess import Popen, PIPE, STDOUT
@@ -66,6 +67,7 @@ class Profile:
         ("command", "list", None, []),
         ("args", "list", None, []),
         ("schedule", "str", None, None),
+        ("stale-after", "duration", None, None),
         ("notifications", "bool", None, True),
         ("wait-for-lock", "str", None, None),
         ("webui-timeout", "str", None, "1800"),
@@ -107,6 +109,8 @@ class Profile:
             self._properties[key] = value in [True, "true", "on", "yes", "1"]
         elif datatype == "size":  # if unit is not specified, KB is assumed.
             self._properties[key] = int(value) if str(value).isnumeric() else (parse_size(value) / 1024)
+        elif datatype == "duration":
+            self._properties[key] = parse_duration(value)
         else:  # if datatype == "str":
             self._properties[key] = str(value)
         if key == "schedule":
@@ -347,7 +351,154 @@ def _is_successful_backup(task, status):
     return _is_backup_task(task) and status == "success"
 
 
+def _state_number(section, key):
+    if not section or not section.get(key):
+        return None
+    try:
+        value = float(section[key])
+    except ValueError:
+        logging.warning("Ignoring invalid %s value in task state", key)
+        return None
+    return value if value > 0 and isfinite(value) else None
+
+
+def _process_is_running(pid):
+    if pid <= 0 or pid > 0xFFFFFFFF:
+        return False
+    if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        kernel32.WaitForSingleObject.restype = wintypes.DWORD
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        handle = kernel32.OpenProcess(0x101000, False, pid)
+        if not handle:
+            return ctypes.get_last_error() == 5
+        try:
+            result = kernel32.WaitForSingleObject(handle, 0)
+            if result == 0x102:
+                return True
+            if result == 0:
+                return False
+            raise OSError(ctypes.get_last_error(), "Unable to inspect process state")
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError as error:
+        if error.errno == errno.ESRCH:
+            return False
+        if error.errno == errno.EPERM:
+            return True
+        raise
+    return True
+
+
+def task_status(task, state, now=None):
+    now = time.time() if now is None else now
+    section = state[task.name] if state and state.has_section(task.name) else None
+    started = _state_number(section, "started")
+    pid = _state_number(section, "pid")
+    completed_at = _state_number(section, "last_run")
+    successful_backup_at = _state_number(section, "last_successful_backup")
+
+    attempt_status = section.get("last_run_status", fallback=None) if section else None
+    completed_status = section.get("last_completed_status", fallback=None) if section else None
+    if section and completed_status is None and completed_at is not None:
+        try:
+            stored_exit_code = section.get("exit_code", fallback=None)
+            exit_code = int(stored_exit_code) if stored_exit_code is not None else None
+        except ValueError:
+            exit_code = None
+        if exit_code is not None:
+            if exit_code == 3 and _is_backup_task(task):
+                completed_status = "partial"
+            else:
+                completed_status = "success" if exit_code == 0 else "failed"
+    if started is not None and pid is None:
+        activity = "starting"
+        attempt_status = "starting"
+    elif (
+        started is not None
+        and pid is not None
+        and pid.is_integer()
+        and _process_is_running(int(pid))
+    ):
+        activity = "running"
+        attempt_status = "running"
+    elif started is not None:
+        activity = "interrupted"
+        attempt_status = "interrupted"
+    elif attempt_status == "running":
+        activity = "idle"
+        attempt_status = "interrupted"
+    else:
+        activity = "idle"
+    if attempt_status is None:
+        attempt_status = completed_status or "never"
+
+    age = max(0, now - successful_backup_at) if successful_backup_at is not None else None
+    try:
+        stale_after = task["stale-after"]
+    except KeyError:
+        stale_after = None
+    if age is None:
+        freshness = "no history"
+    elif stale_after is None:
+        freshness = "threshold not configured"
+    elif age >= stale_after:
+        freshness = "stale"
+    else:
+        freshness = "fresh"
+
+    duration = _state_number(section, "last_completed_duration")
+    if duration is None:
+        duration = _state_number(section, "last_run_duration")
+    active_duration = max(0, now - started) if started is not None else None
+    return {
+        "activity": activity,
+        "attempt_status": attempt_status,
+        "completed_status": completed_status or "never",
+        "completed_at": completed_at,
+        "completed_duration": duration,
+        "active_duration": active_duration,
+        "successful_backup_at": successful_backup_at,
+        "backup_age": age,
+        "freshness": freshness,
+    }
+
+
+def _format_status_time(timestamp, now):
+    if timestamp is None:
+        return "never"
+    when = datetime.fromtimestamp(timestamp)
+    return f"{when:%Y-%m-%d %H:%M:%S} ({time_diff(when, datetime.fromtimestamp(now))})"
+
+
+def _format_duration(seconds):
+    if seconds is None:
+        return "unknown"
+    seconds = int(seconds)
+    hours, seconds = divmod(seconds, 3600)
+    minutes, seconds = divmod(seconds, 60)
+    if hours:
+        return f"{hours}h {minutes}m"
+    if minutes:
+        return f"{minutes}m {seconds}s"
+    return f"{seconds}s"
+
+
 class BaseHandler:
+    recover_interrupted_runs = False
+
     def __init__(self, config_file=None):
         self.config_file = Path(config_file) if config_file else Path(PROG_HOME, "config.ini")
         _ensure_private_directory(PROG_HOME)
@@ -405,9 +556,9 @@ class BaseHandler:
         for task in self.tasks:
             section = status[task.name] if status.has_section(task.name) else None
             started = section.getfloat("started", fallback=0) if section else 0
-            state_values = {"started": 0, "pid": 0}
+            state_values = {"started": 0, "pid": 0} if self.recover_interrupted_runs else {}
             if section:
-                if started > 0:
+                if started > 0 and self.recover_interrupted_runs:
                     now = time.time()
                     state_values.update(
                         {
@@ -432,10 +583,12 @@ class BaseHandler:
                             if next_run and next_run < datetime.now() + timedelta(hours=12):
                                 task.next_run = next_run
 
-            self.save_state(task.name, state_values, False)
+            if state_values:
+                self.save_state(task.name, state_values, False)
 
         if interrupted_tasks:
             self._write_state()
+        WebRequestHandler.state = self.state
 
     def save_state(self, section, values, write=True):
         if not self.state.has_section(section):
@@ -455,6 +608,28 @@ class BaseHandler:
             if profile.repository:
                 print(f"    > {name} ({profile.description})")
 
+    def dump_status(self):
+        now = time.time()
+        if not self.tasks:
+            print("No backup tasks configured.")
+            return
+        for task in self.tasks:
+            status = task_status(task, self.state, now)
+            active = (
+                f"{status['activity']} for {_format_duration(status['active_duration'])}"
+                if status["activity"] in {"running", "starting"}
+                else status["attempt_status"]
+            )
+            print(
+                f"{task.name}: {active}; "
+                f"last completed {status['completed_status']} at "
+                f"{_format_status_time(status['completed_at'], now)} "
+                f"({_format_duration(status['completed_duration'])}); "
+                f"last successful backup "
+                f"{_format_status_time(status['successful_backup_at'], now)}; "
+                f"freshness {status['freshness']}"
+            )
+
     def run(self, profile=None, args=[]):
         logging.info(f"running {args} on {profile}!")
         self.running = True
@@ -467,7 +642,12 @@ class BaseHandler:
 class ServiceHandler(BaseHandler):
     """Run in service mode (task scheduler) and output to log files"""
 
+    recover_interrupted_runs = True
+
+    recover_interrupted_runs = True
+
     def set_status(self, message, busy=False):
+        WebRequestHandler.service_status = message
         if self.gui and message != self.status:
             self.gui.title = "Prestic backup manager\n" + (message or "idle")
             icon = self.icons["busy" if busy else "norm"]
@@ -751,12 +931,33 @@ class ServiceHandler(BaseHandler):
 
             def tasks_menu():
                 for task in self.tasks:
+                    status = task_status(task, self.state)
+                    activity = (
+                        f"{status['activity'].title()} for "
+                        f"{_format_duration(status['active_duration'])}"
+                        if status["activity"] in {"running", "starting"}
+                        else status["attempt_status"]
+                    )
                     task_menu = pystray.Menu(
                         pystray.MenuItem(task.description, lambda: 1),
                         pystray.Menu.SEPARATOR,
+                        pystray.MenuItem(f"Status: {activity}", lambda: 1),
+                        pystray.MenuItem(
+                            f"Last completed: {status['completed_status']} "
+                            f"{time_diff(datetime.fromtimestamp(status['completed_at'])) if status['completed_at'] else 'never'} "
+                            f"({_format_duration(status['completed_duration'])})",
+                            lambda: 1,
+                        ),
+                        pystray.MenuItem(
+                            f"Last successful backup: "
+                            f"{time_diff(datetime.fromtimestamp(status['successful_backup_at'])) if status['successful_backup_at'] else 'never'}",
+                            lambda: 1,
+                        ),
+                        pystray.MenuItem(f"Freshness: {status['freshness']}", lambda: 1),
+                        pystray.Menu.SEPARATOR,
                         pystray.MenuItem(f"Next run: {time_diff(task.next_run)}", lambda: 1),
                         pystray.MenuItem(
-                            f"Last run: {time_diff(task.last_run)}", make_cb(on_log_click, task)
+                            f"Last log: {time_diff(task.last_run)}", make_cb(on_log_click, task)
                         ),
                         pystray.Menu.SEPARATOR,
                         pystray.MenuItem("Run Now", make_cb(on_run_now_click, task)),
@@ -969,6 +1170,8 @@ class WebRequestHandler(BaseHTTPRequestHandler):
 
     profiles = {}
     snapshots_cache = {}
+    state = ConfigParser()
+    service_status = None
 
     def gen_table(self, rows, header=None):
         content = "<table>"
@@ -982,13 +1185,62 @@ class WebRequestHandler(BaseHTTPRequestHandler):
 
     def route_home(self):
         table = []
-        repos = []
+        now = time.time()
+        running_tasks = []
         for p in self.profiles.values():
-            if p["repository"] and p["repository"] not in repos:
-                table.append([p["name"], p["description"], p["repository"], _web_link(f"/{_web_component(p['name'])}", "snapshots")])
-                repos.append(p["repository"])
-        header = f"<h3>Service status: Idle</h3>"
-        return (200, header + self.gen_table(table, ["Name", "Description", "Repository", "Actions"]))
+            if not p["repository"]:
+                continue
+            status = task_status(p, self.state, now)
+            if status["activity"] in {"running", "starting"}:
+                running_tasks.append(p.name)
+            activity = (
+                f"{status['activity']} for {_format_duration(status['active_duration'])}"
+                if status["activity"] in {"running", "starting"}
+                else f"{status['activity']}; last attempt {status['attempt_status']}"
+            )
+            completed = (
+                f"{status['completed_status']} at "
+                f"{_format_status_time(status['completed_at'], now)} "
+                f"({_format_duration(status['completed_duration'])})"
+            )
+            successful = _format_status_time(status["successful_backup_at"], now)
+            table.append(
+                [
+                    p["name"],
+                    p["description"],
+                    activity,
+                    completed,
+                    successful,
+                    status["freshness"],
+                    p["repository"],
+                    _web_link(f"/{_web_component(p['name'])}", "snapshots"),
+                ]
+            )
+        service_status = self.service_status
+        if service_status is None:
+            service_status = (
+                f"Running task(s): {', '.join(running_tasks)}"
+                if running_tasks
+                else "No task currently running"
+            )
+        header = f"<h3>Service status: {_web_cell(service_status)}</h3>"
+        return (
+            200,
+            header
+            + self.gen_table(
+                table,
+                [
+                    "Name",
+                    "Description",
+                    "Activity",
+                    "Last completed run",
+                    "Last successful backup",
+                    "Freshness",
+                    "Repository",
+                    "Actions",
+                ],
+            ),
+        )
 
     def route_snapshots(self, profile_name):
         if not (profile := self.profiles.get(profile_name)):
@@ -1207,10 +1459,48 @@ def parse_size(size):
     return 0
 
 
+def parse_duration(duration):
+    if duration is None or str(duration).strip() == "":
+        return None
+    match = re.fullmatch(r"\s*(\d+)\s*([a-zA-Z]*)\s*", str(duration))
+    if not match:
+        raise ValueError("stale-after must be a non-negative duration")
+    units = {
+        "": 1,
+        "s": 1,
+        "sec": 1,
+        "second": 1,
+        "seconds": 1,
+        "m": 60,
+        "min": 60,
+        "minute": 60,
+        "minutes": 60,
+        "h": 3600,
+        "hr": 3600,
+        "hour": 3600,
+        "hours": 3600,
+        "d": 86400,
+        "day": 86400,
+        "days": 86400,
+        "w": 604800,
+        "week": 604800,
+        "weeks": 604800,
+    }
+    value, unit = match.groups()
+    unit = unit.lower()
+    if unit not in units:
+        raise ValueError("stale-after units must be seconds, minutes, hours, days or weeks")
+    value = int(value)
+    if value == 0:
+        return None
+    return value * units[unit]
+
+
 def main(argv=None):
     parser = ArgumentParser(description="Prestic Backup Manager (for restic)")
     parser.add_argument("-c", "--config", default=None, help="config file")
     parser.add_argument("-p", "--profile", default="default", help="profile to use")
+    parser.add_argument("--status", action="store_true", help="show task status and backup freshness")
     parser.add_argument("--service", const=True, action="store_const", help="start service")
     parser.add_argument("--keyring", const=True, action="store_const", help="keyring management")
     parser.add_argument("command", nargs="*", help="restic command to run...")
@@ -1218,6 +1508,10 @@ def main(argv=None):
 
     logging.basicConfig(format="[%(levelname)s] %(message)s", level=logging.INFO)
 
+    if args.status:
+        handler = BaseHandler(args.config)
+        handler.dump_status()
+        return
     if args.service:
         handler = ServiceHandler(args.config)
     elif args.keyring:

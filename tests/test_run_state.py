@@ -61,7 +61,7 @@ class RunStateTests(unittest.TestCase):
             with patch("prestic.prestic.PROG_HOME", home), patch(
                 "prestic.prestic.time.time", return_value=200
             ):
-                handler = BaseHandler(config)
+                handler = ServiceHandler(config)
 
             state = handler.state["documents"]
             self.assertEqual(state.get("started"), "0")

@@ -41,6 +41,11 @@ not signal a possibly still-running process. Old task logs may be removed
 after a successful task when `prune-logs-after` is configured; this is
 unrelated to Restic snapshot retention.
 
+`prestic --status` prints each task's current activity, last completed result,
+last successful backup, and freshness. The Web UI and tray menu show the same
+status. `stale-after` accepts seconds or `s`, `m`, `h`, `d`, and `w` units;
+freshness classification is disabled unless a task configures a threshold.
+
 The data directory defaults to `~/.prestic`, or `%APPDATA%\prestic` on Windows
 when `APPDATA` is available. `-c` selects a configuration file, not a separate
 data directory. On POSIX, PRestic restricts its data and log directories and
@@ -75,7 +80,6 @@ single-threaded and slow clients can delay other requests.
 
 ## Known limitations
 
-- The home page's `Idle` label is not live scheduler status.
 - Missed-run handling is limited, and some schedule calculations fail at hour
   or day boundaries. Cyclic profile inheritance is not safely detected.
 - `io-priority` and `wait-for-lock` are declared but not applied. CPU priority

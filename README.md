@@ -74,7 +74,9 @@ Restic and `flag.NAME` supplies a global Restic flag.
 
 Other supported settings include `password`, `password-command`,
 `password-keyring`, `executable`, `notifications`, `verbose`, `option`,
-`cache-dir`, `limit-upload`, `limit-download`, and `webui-timeout`.
+`cache-dir`, `limit-upload`, `limit-download`, `webui-timeout`, and
+`stale-after`. Set `stale-after` to a duration such as `7d` or `12h` to mark a
+backup stale; it is disabled when omitted or set to `0`.
 `cpu-priority` is applied on Windows. The currently declared `io-priority`
 and `wait-for-lock` settings do not have an implementation; use appropriate
 Restic arguments where applicable.
@@ -99,6 +101,9 @@ prestic --service
 
 # Start the service through the GUI entry point
 prestic-gui
+
+# Show task status and backup freshness without starting the service
+prestic --status
 ```
 
 The `--` separator lets Restic options pass through the PRestic argument
@@ -116,13 +121,13 @@ passwords in command arguments or shared configuration.
 
 While the service is running, the interface is available at
 `http://127.0.0.1:8711/`. It lists profiles and snapshots, browses snapshot
-contents, downloads files and shows differences between snapshots.
+contents, downloads files, shows differences between snapshots, and displays
+live task activity, last completed runs and backup freshness.
 
 **The interface has no authentication.** Other users and processes on the
 same machine can access it with the permissions of PRestic. Do not expose it
 through a network proxy. Host and Origin checks do not authenticate local
-users. The home page currently displays a fixed `Idle` label rather than a
-live task status.
+users.
 
 Web UI Restic operations stop after 1800 seconds without output by default;
 active transfers have no overall time limit. Set `webui-timeout` in a profile
