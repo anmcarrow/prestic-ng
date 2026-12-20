@@ -163,16 +163,18 @@ PyPI releases use GitHub Trusted Publishing (OIDC), not a repository secret
 or a local Twine token. Configure the PyPI trusted publisher for repository
 `anmcarrow/prestic-ng`, workflow `release-pypi.yml`, and GitHub environment
 `pypi`. The release workflow runs only for version tags matching `v*`, verifies
-that the tag matches `pyproject.toml`, runs tests, builds and validates both
-distributions, and smoke-tests the installed wheel before the separate
-publish job receives `id-token: write`.
+that the tagged commit is reachable from `main` and that the tag matches
+`pyproject.toml`, runs tests, builds and validates both distributions, and
+smoke-tests the installed wheel before the separate publish job receives
+`id-token: write`. A tag on an unmerged development commit cannot publish.
 
-To publish a release, review the release commit and artifacts, choose a new
+To publish a release, merge the release commit into `main`, choose a new
 version in `pyproject.toml`, update and commit `uv.lock`, and push the matching
-tag, for example `v0.1.1`. PyPI filenames and versions are immutable. Check
-that the package name is available and that the configured trusted publisher
-matches this repository, workflow and environment before a release. Do not add
-PyPI credentials to GitHub secrets or local project files.
+tag from that main-line commit, for example `v0.1.2`. PyPI filenames and
+versions are immutable. Check that the package name is available and that the
+configured trusted publisher matches this repository, workflow and environment
+before a release. Do not add PyPI credentials to GitHub secrets or local
+project files.
 
 The project is MIT licensed; see
 [LICENSE](https://github.com/anmcarrow/prestic-ng/blob/dev/LICENSE).
