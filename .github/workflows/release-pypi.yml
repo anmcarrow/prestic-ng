@@ -1,0 +1,64 @@
+name: Publish to PyPI
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
+        with:
+          version: "0.9.13"
+          enable-cache: false
+      - name: Verify release tag
+        run: |
+          VERSION="$(python -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')"
+          test "$GITHUB_REF_NAME" = "v$VERSION"
+      - name: Run tests
+        run: |
+          uv sync --locked --python 3.12
+          uv run --locked --python 3.12 python -B -m unittest discover -s tests -q
+      - name: Build distributions
+        run: uv build
+      - name: Validate distributions
+        run: uvx --python 3.12 --from twine==7.0.0 twine check --strict dist/*
+      - name: Install built wheel and smoke-test CLI
+        run: |
+          uv venv --python 3.12 "$RUNNER_TEMP/prestic-wheel"
+          uv pip install --python "$RUNNER_TEMP/prestic-wheel/bin/python" dist/*.whl
+          cd "$RUNNER_TEMP"
+          "$RUNNER_TEMP/prestic-wheel/bin/prestic" --help
+          "$RUNNER_TEMP/prestic-wheel/bin/python" -c 'from importlib.resources import files; assert all(files("prestic").joinpath(name).is_file() for name in ("icon.png", "icon-run.png"))'
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: python-package-distributions
+          path: dist/
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/project/prestic-ng/
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: python-package-distributions
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
+        with:
+          packages-dir: dist/

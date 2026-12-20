@@ -266,7 +266,7 @@ wheels = [
 ]
 
 [[package]]
-name = "prestic"
+name = "prestic-ng"
 version = "0.0.2"
 source = { editable = "." }
 dependencies = [

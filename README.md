@@ -30,7 +30,12 @@ Install the development branch from GitHub:
 python -m pip install "git+https://github.com/anmcarrow/prestic-ng.git@dev"
 ```
 
-The distribution is prepared for PyPI, but publication is a separate step.
+Install from PyPI:
+
+```sh
+python -m pip install prestic-ng
+```
+
 It is not necessary to install Restic into the Python environment.
 
 ## Configuration

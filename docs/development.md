@@ -116,12 +116,20 @@ source and license. These are Python distributions, not standalone
 PyInstaller bundles. A full portable build and its platform-specific resources
 require separate validation.
 
-Before any PyPI publication, a maintainer must verify the project name and
-account ownership, choose an unused version, review the exact artifacts and
-release notes, and configure a secure publishing method. A PyPI 404 alone does
-not reserve or guarantee availability of a name. TestPyPI can be used for a
-separate dry run. This repository does not automatically publish a package
-or contain publishing credentials.
+PyPI releases use GitHub Trusted Publishing (OIDC), not a repository secret
+or a local Twine token. Configure the PyPI trusted publisher for repository
+`anmcarrow/prestic-ng`, workflow `release-pypi.yml`, and GitHub environment
+`pypi`. The release workflow runs only for version tags matching `v*`, verifies
+that the tag matches `pyproject.toml`, runs tests, builds and validates both
+distributions, and smoke-tests the installed wheel before the separate
+publish job receives `id-token: write`.
+
+To publish a release, review the release commit and artifacts, choose a new
+version in `pyproject.toml`, update and commit `uv.lock`, and push the matching
+tag, for example `v0.0.2`. PyPI filenames and versions are immutable. Check
+that the package name is available and that the configured trusted publisher
+matches this repository, workflow and environment before triggering the first
+release. Do not add PyPI credentials to GitHub secrets or local project files.
 
 The project is MIT licensed; see
 [LICENSE](https://github.com/anmcarrow/prestic-ng/blob/dev/LICENSE).
