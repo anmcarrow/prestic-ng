@@ -132,6 +132,10 @@ def _local_wall_time_exists(candidate):
     return bool(_local_wall_timestamps(candidate))
 
 
+class SourcePreconditionError(Exception):
+    """A required backup source is missing or unavailable."""
+
+
 if sys.platform == "win32" and Path(os.getenv("APPDATA")).exists():
     PROG_HOME = Path(os.getenv("APPDATA")).joinpath(PROG_NAME)
 else:
@@ -153,6 +157,9 @@ class Profile:
         ("args", "list", None, []),
         ("schedule", "str", None, None),
         ("missed-run-window", "duration", None, None),
+        ("required-paths", "list", None, []),
+        ("required-mountpoints", "list", None, []),
+        ("required-markers", "list", None, []),
         ("stale-after", "duration", None, None),
         ("notifications", "bool", None, True),
         ("notification-events", "list", None, ["success", "partial", "error", "stale"]),
@@ -273,6 +280,34 @@ class Profile:
         self.last_run = last_run or datetime.now()
         self.next_run = self.find_next_run(self.last_run)
 
+    def validate_sources(self):
+        def check_path(value, description, *, marker=False):
+            path = Path(value)
+            try:
+                info = path.stat()
+            except OSError as error:
+                raise SourcePreconditionError(
+                    f"Required {description} is unavailable: {path}"
+                ) from error
+
+            if marker and not stat.S_ISREG(info.st_mode):
+                raise SourcePreconditionError(f"Required marker is not a file: {path}")
+            access = os.R_OK | (os.X_OK if stat.S_ISDIR(info.st_mode) else 0)
+            if not os.access(path, access):
+                raise SourcePreconditionError(f"Required {description} is not accessible: {path}")
+            return info
+
+        for path in self["required-paths"]:
+            check_path(path, "source path")
+
+        for path in self["required-mountpoints"]:
+            info = check_path(path, "mountpoint")
+            if not stat.S_ISDIR(info.st_mode) or not os.path.ismount(path):
+                raise SourcePreconditionError(f"Required mountpoint is not mounted: {path}")
+
+        for path in self["required-markers"]:
+            check_path(path, "marker", marker=True)
+
     def get_command(self, cmd_args=[]):
         args = [*self["executable"]]
         env = {}
@@ -312,6 +347,13 @@ class Profile:
         return env, args
 
     def run(self, cmd_args=[], text_output=True, stdout=None, stderr=None, update_schedule=True):
+        is_backup = (
+            cmd_args[0] == "backup"
+            if cmd_args
+            else _is_backup_task(self)
+        )
+        if is_backup:
+            self.validate_sources()
         env, args = self.get_command(cmd_args)
 
         p_args = {"args": args, "env": {**os.environ, **env}, "stdout": stdout, "stderr": stderr}
@@ -1143,6 +1185,13 @@ class ServiceHandler(BaseHandler):
 
             try:
                 proc = task.run(cmd_args, stdout=PIPE, stderr=STDOUT)
+            except SourcePreconditionError as error:
+                logging.error("%s", error)
+                task_log(str(error))
+                if self.gui:
+                    self.gui.icon = Image.open(PROG_ICON_PATH).convert("RGBA")
+                    self.gui.update_menu()
+                return None, -1, False
             except OSError:
                 logging.error("Unable to start Restic for task %s", task.name)
                 task_log("Unable to start Restic.")
@@ -1373,6 +1422,9 @@ class CommandHandler(BaseHandler):
             logging.info(f"profile: {profile.name} ({profile.description})")
             try:
                 exit(profile.run(args).wait())
+            except SourcePreconditionError as error:
+                logging.error("%s", error)
+                exit(-1)
             except OSError as e:
                 logging.error(f"unable to start restic: {e}")
         else:

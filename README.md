@@ -59,6 +59,7 @@ args =
     /path/to/Documents
     --exclude=*.tmp
 schedule = daily at 02:00
+required-paths = /path/to/Documents
 prune-logs-after = 14
 ```
 
@@ -74,7 +75,8 @@ Restic and `flag.NAME` supplies a global Restic flag.
 
 Other supported settings include `password`, `password-command`,
 `password-keyring`, `executable`, `notifications`, `verbose`, `option`,
-`cache-dir`, `limit-upload`, `limit-download`, `webui-timeout`, and
+`cache-dir`, `limit-upload`, `limit-download`, `webui-timeout`,
+`required-paths`, `required-mountpoints`, `required-markers`, and
 `stale-after`. Set `stale-after` to a duration such as `7d` or `12h` to mark a
 backup stale; it is disabled when omitted or set to `0`. `missed-run-window`
 controls how long an overdue scheduled run remains eligible; it defaults to
@@ -88,6 +90,13 @@ authentication requires TLS. Passwords and webhook bearer tokens are read from
 the system keyring, not the profile file.
 For implicit-TLS SMTP, set `smtp-ssl = true` and
 `smtp-starttls = false`.
+Use `required-paths`, `required-mountpoints`, and `required-markers` to validate
+backup sources before Restic starts. These checks are opt-in and do not add
+paths to the Restic command; list the same sources in `args` as needed. A
+missing or inaccessible required path, unmounted directory, or missing marker
+fails the backup instead of silently archiving an empty mount directory.
+Configured required sources are all mandatory; PRestic does not silently skip
+optional sources.
 `cpu-priority` is applied on Windows. The currently declared `io-priority`
 and `wait-for-lock` settings do not have an implementation; use appropriate
 Restic arguments where applicable.
