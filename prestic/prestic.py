@@ -32,7 +32,7 @@ from pathlib import Path, PurePosixPath
 from queue import Empty, Full, Queue
 from subprocess import Popen, PIPE, STDOUT
 from socketserver import TCPServer
-from threading import Event, Thread
+from threading import Event, Lock, Thread
 from urllib.error import URLError
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
@@ -160,6 +160,9 @@ class Profile:
         ("required-paths", "list", None, []),
         ("required-mountpoints", "list", None, []),
         ("required-markers", "list", None, []),
+        ("retry-attempts", "int", None, 5),
+        ("retry-delay", "int", None, 10),
+        ("idle-timeout", "duration", None, 1800),
         ("stale-after", "duration", None, None),
         ("notifications", "bool", None, True),
         ("notification-events", "list", None, ["success", "partial", "error", "stale"]),
@@ -218,7 +221,14 @@ class Profile:
         elif datatype == "duration":
             self._properties[key] = parse_duration(value)
         elif datatype == "int":
-            self._properties[key] = int(value)
+            value = int(value)
+            if key == "retry-attempts" and value < 0:
+                raise ValueError("retry-attempts must be non-negative")
+            if key == "retry-attempts" and value > 5:
+                raise ValueError("retry-attempts must not exceed 5")
+            if key == "retry-delay" and value < 1:
+                raise ValueError("retry-delay must be greater than zero")
+            self._properties[key] = value
         else:  # if datatype == "str":
             self._properties[key] = str(value)
         if key == "schedule":
@@ -367,8 +377,11 @@ class Profile:
         if sys.platform == "win32":
             cpu_priorities = {"idle": 0x0040, "low": 0x4000, "normal": 0x0020, "high": 0x0080}
             p_args["creationflags"] = cpu_priorities.get(self["cpu-priority"], 0)
+            p_args["creationflags"] |= 0x00000200  # CREATE_NEW_PROCESS_GROUP
             if stdout is not None or stderr is not None:
                 p_args["creationflags"] |= 0x08000000  # CREATE_NO_WINDOW
+        else:
+            p_args["start_new_session"] = True
 
         if update_schedule:
             self.last_run = datetime.now()
@@ -503,6 +516,41 @@ def _is_successful_backup(task, status):
     return _is_backup_task(task) and status == "success"
 
 
+_TRANSIENT_RESTIC_ERRORS = (
+    "connection reset by peer",
+    "connection refused",
+    "connection timed out",
+    "network is unreachable",
+    "no route to host",
+    "i/o timeout",
+    "tls handshake timeout",
+    "temporary failure in name resolution",
+    "context deadline exceeded",
+    "unexpected eof",
+    "broken pipe",
+)
+_PERMANENT_RESTIC_ERRORS = (
+    "permission denied",
+    "unauthorized",
+    "forbidden",
+    "authentication failed",
+    "wrong password",
+    "no key found",
+    "repository does not exist",
+    "invalid config",
+)
+
+
+def _is_transient_restic_error(line):
+    line = line.casefold()
+    return "fatal:" in line and any(marker in line for marker in _TRANSIENT_RESTIC_ERRORS)
+
+
+def _is_permanent_restic_error(line):
+    line = line.casefold()
+    return any(marker in line for marker in _PERMANENT_RESTIC_ERRORS)
+
+
 def _state_number(section, key):
     if not section or not section.get(key):
         return None
@@ -554,6 +602,82 @@ def _process_is_running(pid):
     return True
 
 
+def _process_group_is_running(pgid):
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError as error:
+        if error.errno == errno.ESRCH:
+            return False
+        if error.errno == errno.EPERM:
+            return True
+        raise
+    return True
+
+
+def _terminate_process_tree(process, grace_period):
+    if os.name == "posix":
+        try:
+            os.killpg(process.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            process.terminate()
+
+        deadline = time.monotonic() + grace_period
+        while time.monotonic() < deadline:
+            process.poll()
+            try:
+                os.killpg(process.pid, 0)
+            except ProcessLookupError:
+                break
+            except PermissionError:
+                break
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                time.sleep(min(0.05, remaining))
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        process.wait()
+        return
+
+    if process.poll() is not None:
+        return
+
+    if os.name == "nt":
+        try:
+            process.send_signal(getattr(signal, "CTRL_BREAK_EVENT", signal.SIGTERM))
+        except OSError:
+            process.terminate()
+        try:
+            process.wait(timeout=grace_period)
+        except subprocess.TimeoutExpired:
+            pass
+        subprocess.run(
+            ["taskkill", "/PID", str(process.pid), "/T", "/F"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=max(1, grace_period),
+            check=False,
+        )
+        if process.poll() is None:
+            process.kill()
+        process.wait()
+        return
+
+    process.terminate()
+    try:
+        process.wait(timeout=grace_period)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait()
+
+
 def task_status(task, state, now=None):
     now = time.time() if now is None else now
     section = state[task.name] if state and state.has_section(task.name) else None
@@ -576,8 +700,11 @@ def task_status(task, state, now=None):
             else:
                 completed_status = "success" if exit_code == 0 else "failed"
     if started is not None and pid is None:
-        activity = "starting"
-        attempt_status = "starting"
+        if attempt_status == "retrying":
+            activity = "retrying"
+        else:
+            activity = "starting"
+            attempt_status = "starting"
     elif (
         started is not None
         and pid is not None
@@ -801,7 +928,7 @@ class BaseHandler:
             active = (
                 f"{status['activity']} for "
                 f"{_format_duration(status['active_duration'])}"
-                if status["activity"] in {"running", "starting"}
+                if status["activity"] in {"running", "starting", "retrying"}
                 else status["attempt_status"]
             )
             print(
@@ -829,6 +956,60 @@ class ServiceHandler(BaseHandler):
     recover_interrupted_runs = True
 
     recover_interrupted_runs = True
+    shutdown_grace_seconds = 30
+
+    def __init__(self, config_file=None):
+        self.cancel_event = Event()
+        self._active_process_lock = Lock()
+        self._termination_lock = Lock()
+        self._active_process = None
+        self._task_finished = Event()
+        self._task_finished.set()
+        self._task_cancelled = False
+        super().__init__(config_file)
+
+    def _set_active_process(self, process):
+        lock = getattr(self, "_active_process_lock", None)
+        if lock:
+            with lock:
+                self._active_process = process
+        else:
+            self._active_process = process
+
+    def _get_active_process(self):
+        lock = getattr(self, "_active_process_lock", None)
+        if lock:
+            with lock:
+                return self._active_process
+        return getattr(self, "_active_process", None)
+
+    def _cancel_active_process(self):
+        cancel_event = getattr(self, "cancel_event", None)
+        if cancel_event:
+            cancel_event.set()
+        self._terminate_active_process(cancelled=True)
+
+    def _terminate_active_process(self, *, cancelled):
+        lock = getattr(self, "_termination_lock", None)
+        if lock:
+            with lock:
+                self._terminate_active_process_locked(cancelled)
+        else:
+            self._terminate_active_process_locked(cancelled)
+
+    def _terminate_active_process_locked(self, cancelled):
+        process = self._get_active_process()
+        if process:
+            if cancelled:
+                self._task_cancelled = True
+            _terminate_process_tree(process, self.shutdown_grace_seconds)
+
+    def _wait_for_retry(self, seconds):
+        cancel_event = getattr(self, "cancel_event", None)
+        if cancel_event:
+            return cancel_event.wait(seconds)
+        time.sleep(seconds)
+        return False
 
     def set_status(self, message, busy=False):
         WebRequestHandler.service_status = message
@@ -1132,6 +1313,17 @@ class ServiceHandler(BaseHandler):
             self.notify(str(e), "Webui couldn't start")
 
     def run_task(self, task):
+        task_finished = getattr(self, "_task_finished", None)
+        if task_finished:
+            task_finished.clear()
+        self._task_cancelled = False
+        try:
+            self._run_task(task)
+        finally:
+            if task_finished:
+                task_finished.set()
+
+    def _run_task(self, task):
         try:
             safe_name = urllib.parse.quote(task.name, safe="")
             log_file = Path(PROG_HOME, "logs", f"{time.strftime('%Y.%m.%d_%H.%M')}-{safe_name}.txt")
@@ -1177,12 +1369,26 @@ class ServiceHandler(BaseHandler):
                         pass
                     log_fd = None
 
+        idle_timeout = task["idle-timeout"] if _is_backup_task(task) else None
+        retry_attempts = task["retry-attempts"]
+        retry_delay = task["retry-delay"]
+        if retry_attempts is None:
+            retry_attempts = 5
+        if retry_delay is None:
+            retry_delay = 10
+
         def try_run(cmd_args=[]):
             # Change tray icon to running icon
             if self.gui:
                 self.gui.icon = Image.open(PROG_ICON_PATH.parent / "icon-run.png").convert("RGBA")
                 self.gui.update_menu()
 
+            cancel_event = getattr(self, "cancel_event", None)
+            if cancel_event and cancel_event.is_set():
+                self._task_cancelled = True
+                return None, -signal.SIGINT, False, False, False, False
+
+            self.save_state(task.name, {"pid": 0, "last_run_status": "running"})
             try:
                 proc = task.run(cmd_args, stdout=PIPE, stderr=STDOUT)
             except SourcePreconditionError as error:
@@ -1191,46 +1397,169 @@ class ServiceHandler(BaseHandler):
                 if self.gui:
                     self.gui.icon = Image.open(PROG_ICON_PATH).convert("RGBA")
                     self.gui.update_menu()
-                return None, -1, False
+                return None, -1, False, False, False, False
             except OSError:
                 logging.error("Unable to start Restic for task %s", task.name)
                 task_log("Unable to start Restic.")
                 if self.gui:
                     self.gui.icon = Image.open(PROG_ICON_PATH).convert("RGBA")
                     self.gui.update_menu()
-                return None, -1, False
+                return None, -1, False, False, False, False
+
             last_line = None
+            transient_error = False
+            permanent_error = False
+            timed_out = False
+            output_queue = Queue(maxsize=256)
+            output_done = object()
+            reader = None
 
-            self.save_state(task.name, {"pid": proc.pid})
+            def read_output():
+                try:
+                    for output_line in proc.stdout:
+                        output_queue.put(output_line)
+                except OSError as error:
+                    output_queue.put(error)
+                finally:
+                    close_output = getattr(proc.stdout, "close", None)
+                    if close_output:
+                        try:
+                            close_output()
+                        except OSError:
+                            pass
+                    output_queue.put(output_done)
 
-            task_log("Restic output:\n ")
+            try:
+                self._set_active_process(proc)
+                self.save_state(task.name, {"pid": proc.pid})
+                task_log("Restic output:\n ")
+                reader = Thread(target=read_output, name=f"output-{task.name}", daemon=True)
+                reader.start()
+                last_output_at = time.monotonic()
 
-            for line in proc.stdout:
-                line = line.decode("utf-8", errors="replace") if isinstance(line, bytes) else line
-                if not log_filter or not log_filter.match(line):
-                    task_log(line.strip())
-                    last_line = line.strip()
+                while True:
+                    process_running = not hasattr(proc, "poll") or proc.poll() is None
+                    if os.name == "posix" and isinstance(proc, Popen):
+                        process_running = _process_group_is_running(proc.pid)
+                    if cancel_event and cancel_event.is_set():
+                        self._cancel_active_process()
+                    elapsed = time.monotonic() - last_output_at
+                    if idle_timeout and elapsed >= idle_timeout and process_running:
+                        timed_out = True
+                        self._terminate_active_process(cancelled=False)
 
-            ret = proc.wait()
+                    wait_time = 0.25
+                    if idle_timeout:
+                        wait_time = min(wait_time, max(0, idle_timeout - elapsed))
+                    try:
+                        line = output_queue.get(timeout=wait_time)
+                    except Empty:
+                        continue
+                    if line is output_done:
+                        break
+                    if isinstance(line, OSError):
+                        logging.warning(
+                            "Could not read output from task %s (%s)",
+                            task.name,
+                            type(line).__name__,
+                        )
+                        continue
 
-            task_log(f" \nRestic exit code: {ret}\n ")
+                    line = line.decode("utf-8", errors="replace") if isinstance(line, bytes) else line
+                    last_output_at = time.monotonic()
+                    if "fatal:" in line.casefold():
+                        transient_error |= _is_transient_restic_error(line)
+                    permanent_error |= _is_permanent_restic_error(line)
+                    if not log_filter or not log_filter.match(line):
+                        task_log(line.strip())
+                        last_line = line.strip()
 
-            # Restore tray icon to normal icon
-            if self.gui:
-                self.gui.icon = Image.open(PROG_ICON_PATH).convert("RGBA")
-                self.gui.update_menu()
+                ret = proc.wait()
+                task_log(f" \nRestic exit code: {ret}\n ")
+                return (
+                    last_line,
+                    ret,
+                    True,
+                    timed_out,
+                    transient_error,
+                    permanent_error,
+                )
+            finally:
+                process_running = isinstance(proc, Popen) and proc.poll() is None
+                if os.name == "posix" and isinstance(proc, Popen):
+                    process_running = _process_group_is_running(proc.pid)
+                if process_running:
+                    self._terminate_active_process(cancelled=False)
+                self._set_active_process(None)
+                if reader:
+                    reader.join(timeout=1)
+                if self.gui:
+                    self.gui.icon = Image.open(PROG_ICON_PATH).convert("RGBA")
+                    self.gui.update_menu()
 
-            return last_line, ret, True
-
-        last_line, ret, process_started = try_run()
+        last_line, ret, process_started, timed_out, transient_error, permanent_error = try_run()
 
         # This naive method could be a problem, we should check the lock time ourselves
         # see https://github.com/restic/restic/pull/2391
         if ret == 1 and last_line and "remove stale locks" in last_line:
             logging.warning("task failed because of a stale lock. attempting unlock...")
-            _unlock_line, unlock_ret, _unlock_started = try_run(["unlock"])
+            (
+                _unlock_line,
+                unlock_ret,
+                _unlock_started,
+                _unlock_timed_out,
+                _unlock_transient,
+                _unlock_permanent,
+            ) = try_run(["unlock"])
             if unlock_ret == 0:
-                last_line, ret, process_started = try_run()
+                (
+                    last_line,
+                    ret,
+                    process_started,
+                    timed_out,
+                    transient_error,
+                    permanent_error,
+                ) = try_run()
+
+        retry_number = 0
+        while (
+            retry_number < retry_attempts
+            and ret == 1
+            and process_started
+            and not timed_out
+            and not self._task_cancelled
+            and _is_backup_task(task)
+            and not _has_dry_run(task)
+            and transient_error
+            and not permanent_error
+        ):
+            delay = min(retry_delay * (2**retry_number), 120)
+            retry_number += 1
+            logging.warning(
+                "Transient Restic network error for task %s; retry %d/%d in %d seconds",
+                task.name,
+                retry_number,
+                retry_attempts,
+                delay,
+            )
+            task_log(
+                f"Transient network error; retry {retry_number}/{retry_attempts} "
+                f"in {delay} seconds."
+            )
+            self.save_state(task.name, {"pid": 0, "last_run_status": "retrying"})
+            if self._wait_for_retry(delay):
+                self._task_cancelled = True
+                ret = -signal.SIGINT
+                process_started = True
+                break
+            (
+                last_line,
+                ret,
+                process_started,
+                timed_out,
+                transient_error,
+                permanent_error,
+            ) = try_run()
 
         task.set_last_run()
         if log_fd:
@@ -1240,17 +1569,24 @@ class ServiceHandler(BaseHandler):
                 logging.warning("Could not finish private task log")
                 log_fd = None
 
-        run_status = _classify_task_result(task, ret, process_started=process_started)
+        if timed_out:
+            run_status = "timed_out"
+        elif self._task_cancelled:
+            run_status = "cancelled"
+        else:
+            run_status = _classify_task_result(task, ret, process_started=process_started)
         finished_at = time.time()
-        if ret == 0:
-            status_txt = f"task {task.name} finished successfully."
-            self.prune_old_logs(task)
-        elif run_status == "partial":
-            status_txt = f"task {task.name} finished with some warnings..."
+        if run_status == "timed_out":
+            status_txt = f"task {task.name} timed out due to inactivity."
         elif run_status == "cancelled":
             status_txt = f"task {task.name} was cancelled."
+        elif run_status == "partial":
+            status_txt = f"task {task.name} finished with some warnings..."
         elif run_status == "interrupted":
             status_txt = f"task {task.name} was interrupted."
+        elif ret == 0:
+            status_txt = f"task {task.name} finished successfully."
+            self.prune_old_logs(task)
         else:
             status_txt = f"task {task.name} FAILED with exit code: {ret} !"
             if log_file.exists():
@@ -1283,9 +1619,9 @@ class ServiceHandler(BaseHandler):
             event = None
         if event:
             self.send_external_notifications(task, event, status_txt)
-        if task["notifications"] and ret == 0:
+        if task["notifications"] and ret == 0 and run_status not in {"cancelled", "timed_out"}:
             self.notify(status_txt)
-        if task["notifications"] and ret != 0:
+        if task["notifications"] and (ret != 0 or run_status in {"cancelled", "timed_out"}):
             self.notify(
                 "See the private task log for details." if log_fd else "Private task log unavailable.",
                 status_txt,
@@ -1298,6 +1634,7 @@ class ServiceHandler(BaseHandler):
         self.running = True
         self.status = None
         self.gui = None
+        self.cancel_event.clear()
 
         self.save_state("__prestic__", {"pid": os.getpid()})
         self.set_status("service started")
@@ -1331,7 +1668,7 @@ class ServiceHandler(BaseHandler):
                     activity = (
                         f"{status['activity'].title()} for "
                         f"{_format_duration(status['active_duration'])}"
-                        if status["activity"] in {"running", "starting"}
+                        if status["activity"] in {"running", "starting", "retrying"}
                         else status["attempt_status"]
                     )
                     task_menu = pystray.Menu(
@@ -1377,18 +1714,19 @@ class ServiceHandler(BaseHandler):
             logging.warning(f"proc_gui error: {type(e).__name__} '{e}'")
 
         while self.running:
-            time.sleep(60)
+            self.cancel_event.wait(60)
 
     def stop(self, rc=0):
         logging.info("shutting down...")
-        try:
-            self.running = False
-            if self.gui:
-                self.gui.visible = False
-            if self.webui_server:
-                self.webui_server.shutdown()
-        finally:
-            os._exit(rc)
+        self.running = False
+        self._cancel_active_process()
+        if self.gui:
+            self.gui.visible = False
+        if self.webui_server:
+            Thread(target=self.webui_server.shutdown, daemon=True).start()
+        if not self._task_finished.wait(self.shutdown_grace_seconds + 5):
+            logging.error("Active backup did not finish cleanup after process termination")
+        os._exit(rc)
 
 
 class KeyringHandler(BaseHandler):
@@ -1590,11 +1928,11 @@ class WebRequestHandler(BaseHTTPRequestHandler):
             if not p["repository"]:
                 continue
             status = task_status(p, self.state, now)
-            if status["activity"] in {"running", "starting"}:
+            if status["activity"] in {"running", "starting", "retrying"}:
                 running_tasks.append(p.name)
             activity = (
                 f"{status['activity']} for {_format_duration(status['active_duration'])}"
-                if status["activity"] in {"running", "starting"}
+                if status["activity"] in {"running", "starting", "retrying"}
                 else f"{status['activity']}; last attempt {status['attempt_status']}"
             )
             completed = (

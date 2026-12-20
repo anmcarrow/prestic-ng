@@ -77,10 +77,11 @@ Other supported settings include `password`, `password-command`,
 `password-keyring`, `executable`, `notifications`, `verbose`, `option`,
 `cache-dir`, `limit-upload`, `limit-download`, `webui-timeout`,
 `required-paths`, `required-mountpoints`, `required-markers`, and
-`stale-after`. Set `stale-after` to a duration such as `7d` or `12h` to mark a
-backup stale; it is disabled when omitted or set to `0`. `missed-run-window`
-controls how long an overdue scheduled run remains eligible; it defaults to
-`24h`, and `0` allows a single catch-up run regardless of age.
+`stale-after`, `retry-attempts`, `retry-delay`, and `idle-timeout`. Set
+`stale-after` to a duration such as `7d` or `12h` to mark a backup stale; it is
+disabled when omitted or set to `0`. `missed-run-window` controls how long an
+overdue scheduled run remains eligible; it defaults to `24h`, and `0` allows a
+single catch-up run regardless of age.
 `notifications` controls desktop notifications. External notification events
 are selected with `notification-events` (`success`, `partial`, `error`, and
 `stale`); webhook, SMTP, and sendmail destinations are configured separately.
@@ -97,6 +98,16 @@ missing or inaccessible required path, unmounted directory, or missing marker
 fails the backup instead of silently archiving an empty mount directory.
 Configured required sources are all mandatory; PRestic does not silently skip
 optional sources.
+Backups retry up to five times for recognized transient network errors only.
+`retry-attempts` defaults to `5` (set `0` to disable retries), and
+`retry-delay` sets the initial exponential backoff in seconds (default `10`,
+capped at `120`). Partial backups, authentication or configuration failures,
+checks and user cancellations are not retried. `idle-timeout` defaults to
+`30m` and limits silence between Restic output lines during backups; it is not
+an overall runtime limit. Set it to `0` to disable the timeout. A valid backup
+that produces no output for longer than this interval can be terminated.
+Stopping the service requests graceful termination of the Restic process tree
+and force-terminates remaining processes after `30` seconds.
 `cpu-priority` is applied on Windows. The currently declared `io-priority`
 and `wait-for-lock` settings do not have an implementation; use appropriate
 Restic arguments where applicable.

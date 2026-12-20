@@ -68,6 +68,15 @@ Profiles may declare `required-paths`, `required-mountpoints`, and
 They validate sources but do not add them to the Restic arguments. A failed
 check records a failed task without changing the last successful backup.
 Configured sources are mandatory; no optional source is silently skipped.
+Backup retries are limited to recognized transient network errors with exit
+code 1. `retry-attempts` defaults to 5 and is capped at 5; `retry-delay`
+defaults to 10 seconds, doubles after each failure, and is capped at 120
+seconds. Partial results, authentication/configuration errors, checks and
+cancellations do not retry. `idle-timeout` defaults to 1800 seconds and applies
+only to backups; it measures time since the last Restic output line, not total
+runtime. Setting it to `0` disables the timeout. A valid but silent backup can
+therefore time out. Service shutdown signals the active Restic process group,
+waits up to 30 seconds, then force-terminates remaining processes.
 
 The data directory defaults to `~/.prestic`, or `%APPDATA%\prestic` on Windows
 when `APPDATA` is available. `-c` selects a configuration file, not a separate
