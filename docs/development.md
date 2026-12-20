@@ -30,9 +30,53 @@ The scheduler keeps task status in `status.ini` and captures Restic stdout and
 stderr in per-task logs. It records the actual exit code, treats Restic backup
 exit code 3 as a warning, and retries a failed task after an automatic
 `restic unlock` only when the existing stale-lock message condition is met.
-It does not maintain a separate last-success history. Old task logs may be
-removed after a successful task when `prune-logs-after` is configured; this
-is unrelated to Restic snapshot retention.
+The status file keeps active, completed and last-successful-backup state
+separate. Only a completed full backup with exit code 0 advances the
+last-successful-backup timestamp; exit code 3 is partial, and checks, other
+commands and `backup --dry-run` do not advance it. Existing `last_run` values
+remain readable and are not assumed to be successful backups. State updates
+use a private temporary file and atomic replacement. A leftover active marker
+on startup is recorded as interrupted; PRestic clears its saved PID but does
+not signal a possibly still-running process. Old task logs may be removed
+after a successful task when `prune-logs-after` is configured; this is
+unrelated to Restic snapshot retention.
+
+`prestic --status` prints each task's current activity, last completed result,
+last successful backup, and freshness. The Web UI and tray menu show the same
+status. `stale-after` accepts seconds or `s`, `m`, `h`, `d`, and `w` units;
+freshness classification is disabled unless a task configures a threshold.
+`prestic --status-json` emits the same task information as JSON for external
+monitoring. External notifications can be sent for configured `success`,
+`partial`, `error`, and `stale` events using HTTP(S) webhooks, SMTP, or a
+configured sendmail executable. Webhooks use urllib's system proxy settings
+and reject redirects; webhook and SMTP credentials are fetched from the OS
+keyring. SMTP uses STARTTLS by default and rejects authenticated plaintext
+connections. A stale event is recorded once per stale period and is reset when
+the backup becomes fresh again.
+Schedule expressions are parsed strictly and calculated in local wall time;
+invalid schedules and cyclic inheritance fail during configuration loading.
+On DST fall-back, a repeated local time runs only at its first occurrence;
+nonexistent spring-forward times are skipped. A task may run once after a
+missed schedule when the scheduled time is within `missed-run-window` (default
+`24h`); older missed occurrences are skipped, not replayed. A value of `0`
+removes the age limit but still permits only one catch-up run per task.
+Deadlines are reevaluated against system timestamps, so forward clock changes
+apply the same missed-run window and a backward change does not replay an
+already handled local schedule occurrence.
+Profiles may declare `required-paths`, `required-mountpoints`, and
+`required-markers`; PRestic checks these before any backup process starts.
+They validate sources but do not add them to the Restic arguments. A failed
+check records a failed task without changing the last successful backup.
+Configured sources are mandatory; no optional source is silently skipped.
+Backup retries are limited to recognized transient network errors with exit
+code 1. `retry-attempts` defaults to 5 and is capped at 5; `retry-delay`
+defaults to 10 seconds, doubles after each failure, and is capped at 120
+seconds. Partial results, authentication/configuration errors, checks and
+cancellations do not retry. `idle-timeout` defaults to 1800 seconds and applies
+only to backups; it measures time since the last Restic output line, not total
+runtime. Setting it to `0` disables the timeout. A valid but silent backup can
+therefore time out. Service shutdown signals the active Restic process group,
+waits up to 30 seconds, then force-terminates remaining processes.
 
 The data directory defaults to `~/.prestic`, or `%APPDATA%\prestic` on Windows
 when `APPDATA` is available. `-c` selects a configuration file, not a separate
@@ -68,7 +112,6 @@ single-threaded and slow clients can delay other requests.
 
 ## Known limitations
 
-- The home page's `Idle` label is not live scheduler status.
 - Missed-run handling is limited, and some schedule calculations fail at hour
   or day boundaries. Cyclic profile inheritance is not safely detected.
 - `io-priority` and `wait-for-lock` are declared but not applied. CPU priority

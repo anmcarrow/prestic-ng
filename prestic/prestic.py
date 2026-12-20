@@ -12,20 +12,29 @@ import json
 import html
 import urllib.parse
 import re
+import signal
+import tempfile
+import errno
+import smtplib
+import ssl
+import subprocess
 from argparse import ArgumentParser
 from configparser import ConfigParser
 from copy import deepcopy
 from datetime import datetime, timedelta
+from email.message import EmailMessage
 from getpass import getpass
+from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler
 from io import StringIO, BytesIO
-from math import floor, ceil
+from math import floor, ceil, isfinite
 from pathlib import Path, PurePosixPath
 from queue import Empty, Full, Queue
 from subprocess import Popen, PIPE, STDOUT
 from socketserver import TCPServer
-from threading import Event, Thread
-import subprocess
+from threading import Event, Lock, Thread
+from urllib.error import URLError
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 try:
     from base64 import b64decode
@@ -43,6 +52,89 @@ except:
 PROG_NAME = "prestic"
 PROG_ICON_PATH = Path(__file__).parent / "icon.png"
 PROG_BUILD = "$Format:%h$"
+
+
+def _parse_schedule(schedule):
+    value = str(schedule).strip().lower()
+    if not value:
+        raise ValueError("schedule cannot be empty")
+
+    parts = value.replace(",", " ").split()
+    if "at" in parts:
+        at_index = parts.index("at")
+        if parts.count("at") != 1 or at_index == 0 or at_index != len(parts) - 2:
+            raise ValueError(f"invalid schedule {schedule!r}")
+        parts.remove("at")
+
+    frequencies = {"daily", "weekly", "monthly", "hourly"}
+    weekdays = {"mon": 0, "tue": 1, "wed": 2, "thu": 3, "fri": 4, "sat": 5, "sun": 6}
+    selected_frequencies = [part for part in parts if part in frequencies]
+    selected_weekdays = [weekdays[part] for part in parts if part in weekdays]
+    times = [part for part in parts if re.fullmatch(r"(?:\*|\d{1,2}):\d{1,2}", part)]
+    known = frequencies | set(weekdays) | set(times)
+    if len(selected_frequencies) > 1 or len(times) > 1 or any(part not in known for part in parts):
+        raise ValueError(f"invalid schedule {schedule!r}")
+
+    frequency = selected_frequencies[0] if selected_frequencies else None
+    has_weekdays = bool(selected_weekdays)
+    if frequency in {"daily", "monthly", "hourly"} and has_weekdays:
+        raise ValueError(f"schedule {schedule!r} combines incompatible selectors")
+    if frequency == "hourly" and times:
+        raise ValueError(f"schedule {schedule!r} cannot combine hourly with a time")
+
+    minute = 0
+    hour = 0 if not times else None
+    if times:
+        hour_text, minute_text = times[0].split(":")
+        minute = int(minute_text)
+        if minute > 59:
+            raise ValueError(f"invalid time in schedule {schedule!r}")
+        if hour_text != "*":
+            hour = int(hour_text)
+            if hour > 23:
+                raise ValueError(f"invalid time in schedule {schedule!r}")
+
+    if hour is None:
+        if frequency in {"daily", "weekly", "monthly"}:
+            raise ValueError(f"schedule {schedule!r} requires a fixed hour")
+        return {"kind": "hourly", "minute": minute, "weekdays": set(selected_weekdays)}
+
+    if frequency == "hourly":
+        return {"kind": "hourly", "minute": 0, "weekdays": set()}
+    if frequency == "weekly" or has_weekdays:
+        selected_weekdays = selected_weekdays or [0]
+        kind = "weekly"
+    elif frequency == "monthly":
+        kind = "monthly"
+    else:
+        kind = "daily"
+    return {
+        "kind": kind,
+        "hour": hour,
+        "minute": minute,
+        "weekdays": set(selected_weekdays),
+    }
+
+
+def _local_wall_timestamps(candidate):
+    timestamps = set()
+    for daylight_saving in (0, 1):
+        try:
+            timestamp = time.mktime((*candidate.timetuple()[:8], daylight_saving))
+            if datetime.fromtimestamp(timestamp) == candidate:
+                timestamps.add(timestamp)
+        except (OverflowError, OSError, ValueError):
+            continue
+    return sorted(timestamps)
+
+
+def _local_wall_time_exists(candidate):
+    return bool(_local_wall_timestamps(candidate))
+
+
+class SourcePreconditionError(Exception):
+    """A required backup source is missing or unavailable."""
+
 
 if sys.platform == "win32" and Path(os.getenv("APPDATA")).exists():
     PROG_HOME = Path(os.getenv("APPDATA")).joinpath(PROG_NAME)
@@ -64,7 +156,28 @@ class Profile:
         ("command", "list", None, []),
         ("args", "list", None, []),
         ("schedule", "str", None, None),
+        ("missed-run-window", "duration", None, None),
+        ("required-paths", "list", None, []),
+        ("required-mountpoints", "list", None, []),
+        ("required-markers", "list", None, []),
+        ("retry-attempts", "int", None, 5),
+        ("retry-delay", "int", None, 10),
+        ("idle-timeout", "duration", None, 1800),
+        ("stale-after", "duration", None, None),
         ("notifications", "bool", None, True),
+        ("notification-events", "list", None, ["success", "partial", "error", "stale"]),
+        ("notification-email-from", "str", None, None),
+        ("notification-email-to", "list", None, []),
+        ("sendmail-command", "list", None, []),
+        ("smtp-host", "str", None, None),
+        ("smtp-port", "int", None, 587),
+        ("smtp-starttls", "bool", None, True),
+        ("smtp-ssl", "bool", None, False),
+        ("smtp-username", "str", None, None),
+        ("smtp-password-keyring", "str", None, None),
+        ("webhook-url", "str", None, None),
+        ("webhook-keyring", "str", None, None),
+        ("notification-timeout", "int", None, 10),
         ("wait-for-lock", "str", None, None),
         ("webui-timeout", "str", None, "1800"),
         ("cpu-priority", "str", None, None),
@@ -105,10 +218,26 @@ class Profile:
             self._properties[key] = value in [True, "true", "on", "yes", "1"]
         elif datatype == "size":  # if unit is not specified, KB is assumed.
             self._properties[key] = int(value) if str(value).isnumeric() else (parse_size(value) / 1024)
+        elif datatype == "duration":
+            self._properties[key] = parse_duration(value)
+        elif datatype == "int":
+            value = int(value)
+            if key == "retry-attempts" and value < 0:
+                raise ValueError("retry-attempts must be non-negative")
+            if key == "retry-attempts" and value > 5:
+                raise ValueError("retry-attempts must not exceed 5")
+            if key == "retry-delay" and value < 1:
+                raise ValueError("retry-delay must be greater than zero")
+            self._properties[key] = value
         else:  # if datatype == "str":
             self._properties[key] = str(value)
         if key == "schedule":
-            self.next_run = self.find_next_run()
+            try:
+                self.next_run = self.find_next_run()
+            except ValueError as error:
+                raise ValueError(
+                    f"invalid schedule for profile {self.name}: {error}"
+                ) from error
 
     def is_defined(self, key):
         return self._keymap.get(key, key) in self._properties
@@ -121,41 +250,73 @@ class Profile:
 
     def find_next_run(self, from_time=None):
         if self.schedule:
-            weekdays = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
-
-            from_time = (from_time or datetime.now()) + timedelta(minutes=1)
-            next_run = from_time.replace(hour=0, minute=0, second=0)
-
-            m_days = set(range(1, 32))
-            w_days = set()
-
-            for part in self.schedule.lower().replace(",", " ").split():
-                if part == "monthly":
-                    m_days = {1}
-                elif part == "weekly":
-                    w_days = {0}
-                elif part == "daily":
-                    w_days = {0, 1, 2, 3, 4, 5, 6}
-                elif part == "hourly":
-                    next_run = next_run.replace(hour=int(from_time.hour + 1), minute=int(0))
-                elif part[0:3] in weekdays:
-                    w_days.add(weekdays.index(part[0:3]))
-                elif len(part.split(":")) == 2:
-                    hour, minute = part.split(":")
-                    hour = from_time.hour + 1 if hour == "*" else int(hour)
-                    next_run = next_run.replace(hour=int(hour), minute=int(minute))
-
-            for i in range(from_time.weekday(), from_time.weekday() + 32):
-                if next_run.day in m_days and ((i % 7) in w_days or not w_days):
-                    if next_run >= from_time:
-                        return next_run
-                next_run += timedelta(days=1)
+            reference = from_time or datetime.now()
+            spec = _parse_schedule(self.schedule)
+            if spec["kind"] == "hourly":
+                candidate = reference.replace(
+                    minute=spec["minute"],
+                    second=0,
+                    microsecond=0,
+                )
+                if candidate <= reference:
+                    candidate += timedelta(hours=1)
+                for _ in range(24 * 8):
+                    if (
+                        (not spec["weekdays"] or candidate.weekday() in spec["weekdays"])
+                        and _local_wall_time_exists(candidate)
+                    ):
+                        return candidate
+                    candidate += timedelta(hours=1)
+            else:
+                for day_offset in range(366):
+                    current_date = reference.date() + timedelta(days=day_offset)
+                    if spec["kind"] == "weekly" and current_date.weekday() not in spec["weekdays"]:
+                        continue
+                    if spec["kind"] == "monthly" and current_date.day != 1:
+                        continue
+                    candidate = datetime(
+                        current_date.year,
+                        current_date.month,
+                        current_date.day,
+                        spec["hour"],
+                        spec["minute"],
+                    )
+                    if candidate > reference and _local_wall_time_exists(candidate):
+                        return candidate
 
         return None
 
     def set_last_run(self, last_run=None):
         self.last_run = last_run or datetime.now()
         self.next_run = self.find_next_run(self.last_run)
+
+    def validate_sources(self):
+        def check_path(value, description, *, marker=False):
+            path = Path(value)
+            try:
+                info = path.stat()
+            except OSError as error:
+                raise SourcePreconditionError(
+                    f"Required {description} is unavailable: {path}"
+                ) from error
+
+            if marker and not stat.S_ISREG(info.st_mode):
+                raise SourcePreconditionError(f"Required marker is not a file: {path}")
+            access = os.R_OK | (os.X_OK if stat.S_ISDIR(info.st_mode) else 0)
+            if not os.access(path, access):
+                raise SourcePreconditionError(f"Required {description} is not accessible: {path}")
+            return info
+
+        for path in self["required-paths"]:
+            check_path(path, "source path")
+
+        for path in self["required-mountpoints"]:
+            info = check_path(path, "mountpoint")
+            if not stat.S_ISDIR(info.st_mode) or not os.path.ismount(path):
+                raise SourcePreconditionError(f"Required mountpoint is not mounted: {path}")
+
+        for path in self["required-markers"]:
+            check_path(path, "marker", marker=True)
 
     def get_command(self, cmd_args=[]):
         args = [*self["executable"]]
@@ -196,6 +357,13 @@ class Profile:
         return env, args
 
     def run(self, cmd_args=[], text_output=True, stdout=None, stderr=None, update_schedule=True):
+        is_backup = (
+            cmd_args[0] == "backup"
+            if cmd_args
+            else _is_backup_task(self)
+        )
+        if is_backup:
+            self.validate_sources()
         env, args = self.get_command(cmd_args)
 
         p_args = {"args": args, "env": {**os.environ, **env}, "stdout": stdout, "stderr": stderr}
@@ -209,8 +377,11 @@ class Profile:
         if sys.platform == "win32":
             cpu_priorities = {"idle": 0x0040, "low": 0x4000, "normal": 0x0020, "high": 0x0080}
             p_args["creationflags"] = cpu_priorities.get(self["cpu-priority"], 0)
+            p_args["creationflags"] |= 0x00000200  # CREATE_NEW_PROCESS_GROUP
             if stdout is not None or stderr is not None:
                 p_args["creationflags"] |= 0x08000000  # CREATE_NO_WINDOW
+        else:
+            p_args["start_new_session"] = True
 
         if update_schedule:
             self.last_run = datetime.now()
@@ -260,7 +431,377 @@ def _open_private_text(path, *, encoding=None, errors=None):
         raise
 
 
+def _atomic_write_private_text(path, text):
+    path = Path(path)
+    if path.is_symlink():
+        path = path.resolve()
+
+    if path.exists():
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        fd = os.open(path, flags)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode):
+                raise OSError("Private file is not a regular file")
+            if os.name == "posix":
+                if info.st_nlink != 1:
+                    raise OSError("Private file has multiple hard links")
+                os.fchmod(fd, 0o600)
+        finally:
+            os.close(fd)
+
+    fd, temporary_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    temporary_path = Path(temporary_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as file:
+            file.write(text)
+            file.flush()
+            os.fsync(file.fileno())
+        os.replace(temporary_path, path)
+        temporary_path = None
+        if os.name == "posix":
+            directory_fd = os.open(
+                path.parent,
+                os.O_RDONLY | getattr(os, "O_DIRECTORY", 0),
+            )
+            try:
+                os.fsync(directory_fd)
+            finally:
+                os.close(directory_fd)
+    finally:
+        if temporary_path is not None:
+            try:
+                temporary_path.unlink()
+            except FileNotFoundError:
+                pass
+
+
+def _is_backup_task(task):
+    return "backup" in (getattr(task, "command", []) or [])
+
+
+def _has_dry_run(task):
+    arguments = [
+        *(getattr(task, "command", []) or []),
+        *(getattr(task, "args", []) or []),
+    ]
+    dry_run_flag = getattr(task, "_properties", {}).get("flag.dry-run")
+    if str(dry_run_flag).lower() in {"1", "true", "yes", "on"}:
+        return True
+    return any(
+        argument == "--dry-run"
+        or argument.partition("=")[0] == "--dry-run"
+        and argument.partition("=")[2].lower() in {"1", "true", "yes", "on"}
+        for argument in arguments
+    )
+
+
+def _classify_task_result(task, return_code, *, process_started=True):
+    if not process_started:
+        return "failed"
+    if return_code in (-signal.SIGINT, 128 + signal.SIGINT, 0xC000013A):
+        return "cancelled"
+    if return_code is None or return_code < 0:
+        return "interrupted"
+    if _is_backup_task(task) and return_code == 3:
+        return "partial"
+    if return_code != 0:
+        return "failed"
+    if _is_backup_task(task) and _has_dry_run(task):
+        return "dry_run"
+    return "success"
+
+
+def _is_successful_backup(task, status):
+    return _is_backup_task(task) and status == "success"
+
+
+_TRANSIENT_RESTIC_ERRORS = (
+    "connection reset by peer",
+    "connection refused",
+    "connection timed out",
+    "network is unreachable",
+    "no route to host",
+    "i/o timeout",
+    "tls handshake timeout",
+    "temporary failure in name resolution",
+    "context deadline exceeded",
+    "unexpected eof",
+    "broken pipe",
+)
+_PERMANENT_RESTIC_ERRORS = (
+    "permission denied",
+    "unauthorized",
+    "forbidden",
+    "authentication failed",
+    "wrong password",
+    "no key found",
+    "repository does not exist",
+    "invalid config",
+)
+
+
+def _is_transient_restic_error(line):
+    line = line.casefold()
+    return "fatal:" in line and any(marker in line for marker in _TRANSIENT_RESTIC_ERRORS)
+
+
+def _is_permanent_restic_error(line):
+    line = line.casefold()
+    return any(marker in line for marker in _PERMANENT_RESTIC_ERRORS)
+
+
+def _state_number(section, key):
+    if not section or not section.get(key):
+        return None
+    try:
+        value = float(section[key])
+    except ValueError:
+        logging.warning("Ignoring invalid %s value in task state", key)
+        return None
+    return value if value > 0 and isfinite(value) else None
+
+
+def _process_is_running(pid):
+    if pid <= 0 or pid > 0xFFFFFFFF:
+        return False
+    if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        kernel32.WaitForSingleObject.restype = wintypes.DWORD
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        handle = kernel32.OpenProcess(0x101000, False, pid)
+        if not handle:
+            return ctypes.get_last_error() == 5
+        try:
+            result = kernel32.WaitForSingleObject(handle, 0)
+            if result == 0x102:
+                return True
+            if result == 0:
+                return False
+            raise OSError(ctypes.get_last_error(), "Unable to inspect process state")
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError as error:
+        if error.errno == errno.ESRCH:
+            return False
+        if error.errno == errno.EPERM:
+            return True
+        raise
+    return True
+
+
+def _process_group_is_running(pgid):
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError as error:
+        if error.errno == errno.ESRCH:
+            return False
+        if error.errno == errno.EPERM:
+            return True
+        raise
+    return True
+
+
+def _terminate_process_tree(process, grace_period):
+    if os.name == "posix":
+        try:
+            os.killpg(process.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            process.terminate()
+
+        deadline = time.monotonic() + grace_period
+        while time.monotonic() < deadline:
+            process.poll()
+            try:
+                os.killpg(process.pid, 0)
+            except ProcessLookupError:
+                break
+            except PermissionError:
+                break
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                time.sleep(min(0.05, remaining))
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        process.wait()
+        return
+
+    if process.poll() is not None:
+        return
+
+    if os.name == "nt":
+        try:
+            process.send_signal(getattr(signal, "CTRL_BREAK_EVENT", signal.SIGTERM))
+        except OSError:
+            process.terminate()
+        try:
+            process.wait(timeout=grace_period)
+        except subprocess.TimeoutExpired:
+            pass
+        subprocess.run(
+            ["taskkill", "/PID", str(process.pid), "/T", "/F"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=max(1, grace_period),
+            check=False,
+        )
+        if process.poll() is None:
+            process.kill()
+        process.wait()
+        return
+
+    process.terminate()
+    try:
+        process.wait(timeout=grace_period)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait()
+
+
+def task_status(task, state, now=None):
+    now = time.time() if now is None else now
+    section = state[task.name] if state and state.has_section(task.name) else None
+    started = _state_number(section, "started")
+    pid = _state_number(section, "pid")
+    completed_at = _state_number(section, "last_run")
+    successful_backup_at = _state_number(section, "last_successful_backup")
+
+    attempt_status = section.get("last_run_status", fallback=None) if section else None
+    completed_status = section.get("last_completed_status", fallback=None) if section else None
+    if section and completed_status is None and completed_at is not None:
+        try:
+            stored_exit_code = section.get("exit_code", fallback=None)
+            exit_code = int(stored_exit_code) if stored_exit_code is not None else None
+        except ValueError:
+            exit_code = None
+        if exit_code is not None:
+            if exit_code == 3 and _is_backup_task(task):
+                completed_status = "partial"
+            else:
+                completed_status = "success" if exit_code == 0 else "failed"
+    if started is not None and pid is None:
+        if attempt_status == "retrying":
+            activity = "retrying"
+        else:
+            activity = "starting"
+            attempt_status = "starting"
+    elif (
+        started is not None
+        and pid is not None
+        and pid.is_integer()
+        and _process_is_running(int(pid))
+    ):
+        activity = "running"
+        attempt_status = "running"
+    elif started is not None:
+        activity = "interrupted"
+        attempt_status = "interrupted"
+    elif attempt_status == "running":
+        activity = "idle"
+        attempt_status = "interrupted"
+    else:
+        activity = "idle"
+    if attempt_status is None:
+        attempt_status = completed_status or "never"
+
+    age = max(0, now - successful_backup_at) if successful_backup_at is not None else None
+    try:
+        stale_after = task["stale-after"]
+    except KeyError:
+        stale_after = None
+    if age is None:
+        freshness = "no history"
+    elif stale_after is None:
+        freshness = "threshold not configured"
+    elif age >= stale_after:
+        freshness = "stale"
+    else:
+        freshness = "fresh"
+
+    duration = _state_number(section, "last_completed_duration")
+    if duration is None:
+        duration = _state_number(section, "last_run_duration")
+    active_duration = max(0, now - started) if started is not None else None
+    return {
+        "activity": activity,
+        "attempt_status": attempt_status,
+        "completed_status": completed_status or "never",
+        "completed_at": completed_at,
+        "completed_duration": duration,
+        "active_duration": active_duration,
+        "successful_backup_at": successful_backup_at,
+        "backup_age": age,
+        "stale_after": stale_after,
+        "freshness": freshness,
+    }
+
+
+def _is_scheduled_run_within_window(task, scheduled_for, now):
+    timestamps = _local_wall_timestamps(scheduled_for)
+    if not timestamps:
+        return False
+    scheduled_timestamp = timestamps[0]
+    now_timestamp = float(now)
+    if now_timestamp < scheduled_timestamp:
+        return False
+    window = task["missed-run-window"]
+    if window is None and not task.is_defined("missed-run-window"):
+        window = 24 * 60 * 60
+    return window is None or now_timestamp - scheduled_timestamp <= window
+
+
+def _reschedule_after_scheduled_run(task, scheduled_for, now):
+    task.next_run = task.find_next_run(max(now, scheduled_for))
+
+
+def _format_status_time(timestamp, now):
+    if timestamp is None:
+        return "never"
+    when = datetime.fromtimestamp(timestamp)
+    return f"{when:%Y-%m-%d %H:%M:%S} ({time_diff(when, datetime.fromtimestamp(now))})"
+
+
+def _format_duration(seconds):
+    if seconds is None:
+        return "unknown"
+    seconds = int(seconds)
+    hours, seconds = divmod(seconds, 3600)
+    minutes, seconds = divmod(seconds, 60)
+    if hours:
+        return f"{hours}h {minutes}m"
+    if minutes:
+        return f"{minutes}m {seconds}s"
+    return f"{seconds}s"
+
+
+class _NoRedirectHandler(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, new_url):
+        return None
+
+
 class BaseHandler:
+    recover_interrupted_runs = False
+
     def __init__(self, config_file=None):
         self.config_file = Path(config_file) if config_file else Path(PROG_HOME, "config.ini")
         _ensure_private_directory(PROG_HOME)
@@ -287,59 +828,118 @@ class BaseHandler:
         }
         WebRequestHandler.profiles = self.profiles # Temp hack :()
 
-        # Process profile inheritance
-        inherits = True
-        while inherits:
-            inherits = False
-            for name, profile in self.profiles.items():
-                if not profile["inherit"]:
-                    continue
-
-                inherits = True
-
+        def resolve_inheritance(name, ancestors=()):
+            if name in ancestors:
+                chain = " -> ".join((*ancestors, name))
+                raise ValueError(f"cyclic profile inheritance: {chain}")
+            profile = self.profiles[name]
+            while profile["inherit"]:
                 parent_name = profile["inherit"][0]
-                parent = self.profiles.get(parent_name)
-
-                if not parent:
-                    exit(f"[error] profile {name} inherits non-existing parent {parent_name}")
-                elif parent_name == profile.name:
-                    exit(f"[error] profile {name} cannot inherit from itself")
-                elif parent["inherit"]:
-                    continue
-
-                profile.inherit(parent)
+                if parent_name not in self.profiles:
+                    raise ValueError(
+                        f"profile {name} inherits non-existing parent {parent_name}"
+                    )
+                resolve_inheritance(parent_name, (*ancestors, name))
+                profile.inherit(self.profiles[parent_name])
                 profile["inherit"].pop(0)
+
+        for name in self.profiles:
+            resolve_inheritance(name)
 
         self.tasks = [t for t in self.profiles.values() if t.command and t.repository]
         self.state = status
 
         # Setup task status
+        interrupted_tasks = False
         for task in self.tasks:
-            try:
-                self.save_state(task.name, {"started": 0, "pid": 0}, False)
-                task.set_last_run(datetime.fromtimestamp(status[task.name].getfloat("last_run")))
-                # Do not try to catch up if the task was supposed to run less than one day ago
-                # and is supposed to run again today
-                if task.next_run > datetime.now() - timedelta(
-                    days=1
-                ) and task.find_next_run() < datetime.now() + timedelta(hours=12):
-                    task.next_run = task.find_next_run()
-            except:
-                pass
+            section = status[task.name] if status.has_section(task.name) else None
+            started = section.getfloat("started", fallback=0) if section else 0
+            state_values = {"started": 0, "pid": 0} if self.recover_interrupted_runs else {}
+            if section:
+                if started > 0 and self.recover_interrupted_runs:
+                    now = time.time()
+                    state_values.update(
+                        {
+                            "last_run_started": started,
+                            "last_run_status": "interrupted",
+                            "last_run_finished": now,
+                            "last_run_duration": max(0, now - started),
+                        }
+                    )
+                    interrupted_tasks = True
+                last_run = section.get("last_run", fallback=None)
+                if last_run:
+                    try:
+                        task.set_last_run(datetime.fromtimestamp(float(last_run)))
+                    except (OverflowError, OSError, ValueError):
+                        logging.warning("Ignoring invalid last-run timestamp for task %s", task.name)
+
+            if state_values:
+                self.save_state(task.name, state_values, False)
+
+        if interrupted_tasks:
+            self._write_state()
+        WebRequestHandler.state = self.state
 
     def save_state(self, section, values, write=True):
         if not self.state.has_section(section):
             self.state.add_section(section)
         self.state[section].update({k: str(v) for k, v in values.items()})
         if write:
-            with _open_private_text(Path(PROG_HOME, "status.ini")) as fp:
-                self.state.write(fp)
+            self._write_state()
+
+    def _write_state(self):
+        state = StringIO()
+        self.state.write(state)
+        _atomic_write_private_text(Path(PROG_HOME, "status.ini"), state.getvalue())
 
     def dump_profiles(self):
         print(f"\nAvailable profiles:")
         for name, profile in self.profiles.items():
             if profile.repository:
                 print(f"    > {name} ({profile.description})")
+
+    def dump_status(self, as_json=False):
+        now = time.time()
+        statuses = [task_status(task, self.state, now) for task in self.tasks]
+        results = []
+        for task, status in zip(self.tasks, statuses):
+            results.append(
+                {
+                    "task": task.name,
+                    "activity": status["activity"],
+                    "last_attempt_status": status["attempt_status"],
+                    "last_completed_status": status["completed_status"],
+                    "last_completed_at": status["completed_at"],
+                    "last_completed_duration_seconds": status["completed_duration"],
+                    "last_successful_backup_at": status["successful_backup_at"],
+                    "backup_age_seconds": status["backup_age"],
+                    "stale_after_seconds": status["stale_after"],
+                    "freshness": status["freshness"],
+                }
+            )
+        if as_json:
+            print(json.dumps({"tasks": results}, ensure_ascii=False, indent=2))
+            return
+        if not self.tasks:
+            print("No backup tasks configured.")
+            return
+        for task, status in zip(self.tasks, statuses):
+            active = (
+                f"{status['activity']} for "
+                f"{_format_duration(status['active_duration'])}"
+                if status["activity"] in {"running", "starting", "retrying"}
+                else status["attempt_status"]
+            )
+            print(
+                f"{task.name}: {active}; "
+                f"last completed {status['completed_status']} at "
+                f"{_format_status_time(status['completed_at'], now)} "
+                f"({_format_duration(status['completed_duration'])}); "
+                f"last successful backup "
+                f"{_format_status_time(status['successful_backup_at'], now)}; "
+                f"freshness {status['freshness']}"
+            )
 
     def run(self, profile=None, args=[]):
         logging.info(f"running {args} on {profile}!")
@@ -353,7 +953,66 @@ class BaseHandler:
 class ServiceHandler(BaseHandler):
     """Run in service mode (task scheduler) and output to log files"""
 
+    recover_interrupted_runs = True
+
+    recover_interrupted_runs = True
+    shutdown_grace_seconds = 30
+
+    def __init__(self, config_file=None):
+        self.cancel_event = Event()
+        self._active_process_lock = Lock()
+        self._termination_lock = Lock()
+        self._active_process = None
+        self._task_finished = Event()
+        self._task_finished.set()
+        self._task_cancelled = False
+        super().__init__(config_file)
+
+    def _set_active_process(self, process):
+        lock = getattr(self, "_active_process_lock", None)
+        if lock:
+            with lock:
+                self._active_process = process
+        else:
+            self._active_process = process
+
+    def _get_active_process(self):
+        lock = getattr(self, "_active_process_lock", None)
+        if lock:
+            with lock:
+                return self._active_process
+        return getattr(self, "_active_process", None)
+
+    def _cancel_active_process(self):
+        cancel_event = getattr(self, "cancel_event", None)
+        if cancel_event:
+            cancel_event.set()
+        self._terminate_active_process(cancelled=True)
+
+    def _terminate_active_process(self, *, cancelled):
+        lock = getattr(self, "_termination_lock", None)
+        if lock:
+            with lock:
+                self._terminate_active_process_locked(cancelled)
+        else:
+            self._terminate_active_process_locked(cancelled)
+
+    def _terminate_active_process_locked(self, cancelled):
+        process = self._get_active_process()
+        if process:
+            if cancelled:
+                self._task_cancelled = True
+            _terminate_process_tree(process, self.shutdown_grace_seconds)
+
+    def _wait_for_retry(self, seconds):
+        cancel_event = getattr(self, "cancel_event", None)
+        if cancel_event:
+            return cancel_event.wait(seconds)
+        time.sleep(seconds)
+        return False
+
     def set_status(self, message, busy=False):
+        WebRequestHandler.service_status = message
         if self.gui and message != self.status:
             self.gui.title = "Prestic backup manager\n" + (message or "idle")
             icon = self.icons["busy" if busy else "norm"]
@@ -372,6 +1031,151 @@ class ServiceHandler(BaseHandler):
                 time.sleep(5)  # 0.5s needed for stability, rest to give time for reading
         except Exception as e:
             logging.warning(f"Notification failed: {e}")
+
+    def send_external_notifications(self, task, event, message):
+        events = task["notification-events"]
+        if not isinstance(events, list) or event not in events:
+            return
+
+        timeout = task["notification-timeout"]
+        if timeout <= 0:
+            logging.warning("Notification timeout must be greater than zero for task %s", task.name)
+            return
+
+        payload = {
+            "event": event,
+            "task": task.name,
+            "message": message,
+            "timestamp": datetime.now().astimezone().isoformat(),
+            "last_successful_backup": None,
+        }
+        if self.state.has_section(task.name):
+            payload["last_successful_backup"] = self.state[task.name].get(
+                "last_successful_backup"
+            )
+        body = json.dumps(payload, ensure_ascii=False)
+
+        if task["webhook-url"]:
+            try:
+                url = urllib.parse.urlsplit(task["webhook-url"])
+                if url.scheme not in {"http", "https"} or not url.netloc:
+                    raise ValueError("webhook URL must use HTTP or HTTPS")
+                headers = {"Content-Type": "application/json", "User-Agent": "prestic-ng"}
+                if task["webhook-keyring"]:
+                    if not keyring:
+                        raise RuntimeError("keyring is unavailable")
+                    try:
+                        token = keyring.get_password(PROG_NAME, task["webhook-keyring"])
+                    except Exception as error:
+                        raise RuntimeError(
+                            f"webhook keyring lookup failed ({type(error).__name__})"
+                        ) from None
+                    if not token:
+                        raise RuntimeError("webhook keyring entry is unavailable")
+                    headers["Authorization"] = f"Bearer {token}"
+                request = Request(
+                    url.geturl(),
+                    data=body.encode("utf-8"),
+                    headers=headers,
+                    method="POST",
+                )
+                opener = build_opener(_NoRedirectHandler)
+                with opener.open(request, timeout=timeout) as response:
+                    if not 200 <= response.status < 300:
+                        raise RuntimeError(f"webhook returned HTTP {response.status}")
+            except (OSError, HTTPException, URLError, ValueError, RuntimeError) as error:
+                logging.warning(
+                    "Webhook notification failed for task %s (%s)",
+                    task.name,
+                    type(error).__name__,
+                )
+
+        recipients = task["notification-email-to"]
+        sender = task["notification-email-from"]
+        if not (recipients or task["sendmail-command"] or task["smtp-host"]):
+            return
+        if not recipients or not sender:
+            logging.warning("Email notification needs sender and recipients for task %s", task.name)
+            return
+
+        try:
+            email = EmailMessage()
+            email["From"] = sender
+            email["To"] = ", ".join(recipients)
+            email["Subject"] = f"[prestic] {event}: {task.name}"
+            email.set_content(body)
+        except (TypeError, ValueError) as error:
+            logging.warning(
+                "Email notification configuration is invalid for task %s (%s)",
+                task.name,
+                type(error).__name__,
+            )
+            return
+
+        if task["smtp-host"]:
+            try:
+                if task["smtp-ssl"] and task["smtp-starttls"]:
+                    raise ValueError("smtp-ssl and smtp-starttls cannot both be enabled")
+                if (
+                    task["smtp-username"]
+                    and not task["smtp-ssl"]
+                    and not task["smtp-starttls"]
+                ):
+                    raise ValueError("SMTP authentication requires TLS")
+                context = ssl.create_default_context()
+                client_type = smtplib.SMTP_SSL if task["smtp-ssl"] else smtplib.SMTP
+                with client_type(
+                    task["smtp-host"],
+                    task["smtp-port"],
+                    timeout=timeout,
+                    **({"context": context} if task["smtp-ssl"] else {}),
+                ) as client:
+                    if task["smtp-starttls"]:
+                        client.starttls(context=context)
+                    if task["smtp-username"]:
+                        if not keyring:
+                            raise RuntimeError("keyring is unavailable")
+                        try:
+                            password = keyring.get_password(
+                                PROG_NAME,
+                                task["smtp-password-keyring"],
+                            )
+                        except Exception as error:
+                            raise RuntimeError(
+                                f"SMTP keyring lookup failed ({type(error).__name__})"
+                            ) from None
+                        if not password:
+                            raise RuntimeError("SMTP password keyring entry is unavailable")
+                        client.login(task["smtp-username"], password)
+                    client.send_message(email)
+            except (OSError, smtplib.SMTPException, ValueError, RuntimeError) as error:
+                logging.warning(
+                    "SMTP notification failed for task %s (%s)",
+                    task.name,
+                    type(error).__name__,
+                )
+
+        if task["sendmail-command"]:
+            try:
+                command = list(task["sendmail-command"])
+                if "-t" not in command:
+                    command.append("-t")
+                result = subprocess.run(
+                    command,
+                    input=email.as_bytes(),
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=timeout,
+                    check=False,
+                )
+                if result.returncode:
+                    raise RuntimeError(f"sendmail exited with code {result.returncode}")
+            except (OSError, subprocess.SubprocessError, ValueError, RuntimeError) as error:
+                logging.warning(
+                    "Sendmail notification failed for task %s (%s)",
+                    task.name,
+                    type(error).__name__,
+                )
 
     def prune_old_logs(self, task):
         """Delete logs related to the task that are older than the prune-logs-after parameter."""
@@ -406,8 +1210,6 @@ class ServiceHandler(BaseHandler):
             logging.error(f"Error while pruning logs for task {task.name}: {e}")
 
     def proc_scheduler(self):
-        # TO DO: Handle missed tasks more gracefully (ie computer sleep). We shouldn't run a
-        # missed task if its next schedule is soon anyway (like we do in load_config)
         logging.info("scheduler running with %d tasks" % len(self.tasks))
         for task in self.tasks:
             logging.info(f"    > {task.name} will next run {time_diff(task.next_run)}")
@@ -419,15 +1221,22 @@ class ServiceHandler(BaseHandler):
                 for task in self.tasks:
                     if not task.next_run:
                         continue
-                    elif task.next_run <= datetime.now():
-                        self.run_task(task)
+                    scheduled_timestamps = _local_wall_timestamps(task.next_run)
+                    if not scheduled_timestamps:
+                        task.next_run = task.find_next_run(datetime.now())
+                        continue
+                    if scheduled_timestamps[0] <= time.time():
+                        self.run_scheduled_task(task)
                     if not next_task:
                         next_task = task
                     elif task.next_run and next_task.next_run and task.next_run < next_task.next_run:
                         next_task = task
 
+                self.check_stale_tasks()
+
                 if next_task:
-                    sleep_time = max(0, (next_task.next_run - datetime.now()).total_seconds())
+                    next_timestamp = _local_wall_timestamps(next_task.next_run)[0]
+                    sleep_time = max(0, next_timestamp - time.time())
                     self.set_status(f"{next_task.name} will run {time_diff(next_task.next_run)}")
                 else:
                     self.set_status(f"no scheduled task")
@@ -445,6 +1254,50 @@ class ServiceHandler(BaseHandler):
 
             time.sleep(min(sleep_time, 10))
 
+    def run_scheduled_task(self, task):
+        scheduled_for = task.next_run
+        now = time.time()
+        if not scheduled_for or not _is_scheduled_run_within_window(task, scheduled_for, now):
+            if scheduled_for:
+                logging.info(
+                    "Skipping overdue task %s; scheduled for %s and outside its run window",
+                    task.name,
+                    scheduled_for.isoformat(),
+                )
+                task.next_run = task.find_next_run(datetime.now())
+            return
+
+        try:
+            self.run_task(task)
+        finally:
+            _reschedule_after_scheduled_run(task, scheduled_for, datetime.now())
+
+    def check_stale_tasks(self):
+        now = time.time()
+        for task in self.tasks:
+            status = task_status(task, self.state, now)
+            notified = (
+                self.state.get(task.name, "stale_notified", fallback="")
+                if self.state.has_section(task.name)
+                else ""
+            )
+            if status["freshness"] == "stale" and status["activity"] not in {
+                "running",
+                "starting",
+            }:
+                if notified or "stale" not in task["notification-events"]:
+                    continue
+                message = (
+                    f"Task {task.name} has a stale backup; last successful backup "
+                    f"{_format_status_time(status['successful_backup_at'], now)}."
+                )
+                if task["notifications"]:
+                    self.notify(message, "Backup is stale")
+                self.send_external_notifications(task, "stale", message)
+                self.save_state(task.name, {"stale_notified": now})
+            elif status["freshness"] != "stale" and notified:
+                self.save_state(task.name, {"stale_notified": ""})
+
     def proc_webui(self):
         time.sleep(1)  # Wait for the gui to come up so we can show errors
         try:
@@ -460,6 +1313,17 @@ class ServiceHandler(BaseHandler):
             self.notify(str(e), "Webui couldn't start")
 
     def run_task(self, task):
+        task_finished = getattr(self, "_task_finished", None)
+        if task_finished:
+            task_finished.clear()
+        self._task_cancelled = False
+        try:
+            self._run_task(task)
+        finally:
+            if task_finished:
+                task_finished.set()
+
+    def _run_task(self, task):
         try:
             safe_name = urllib.parse.quote(task.name, safe="")
             log_file = Path(PROG_HOME, "logs", f"{time.strftime('%Y.%m.%d_%H.%M')}-{safe_name}.txt")
@@ -470,12 +1334,24 @@ class ServiceHandler(BaseHandler):
             log_file = Path("-")
             log_fd = None
 
-        if "backup" in task.command:  # and task.verbose < 2:
+        if _is_backup_task(task):  # and task.verbose < 2:
             log_filter = re.compile(r"^unchanged\\s/")
         else:
             log_filter = None
 
-        self.save_state(task.name, {"started": time.time(), "log_file": log_file.name})
+        started_at = time.time()
+        self.save_state(
+            task.name,
+            {
+                "started": started_at,
+                "pid": 0,
+                "last_run_started": started_at,
+                "last_run_finished": 0,
+                "last_run_duration": 0,
+                "last_run_status": "running",
+                "log_file": log_file.name,
+            },
+        )
         self.set_status(f"running task {task.name}", True)
         if task["notifications"]:
             self.notify(f"Running task {task.name}")
@@ -493,52 +1369,197 @@ class ServiceHandler(BaseHandler):
                         pass
                     log_fd = None
 
+        idle_timeout = task["idle-timeout"] if _is_backup_task(task) else None
+        retry_attempts = task["retry-attempts"]
+        retry_delay = task["retry-delay"]
+        if retry_attempts is None:
+            retry_attempts = 5
+        if retry_delay is None:
+            retry_delay = 10
+
         def try_run(cmd_args=[]):
             # Change tray icon to running icon
             if self.gui:
                 self.gui.icon = Image.open(PROG_ICON_PATH.parent / "icon-run.png").convert("RGBA")
                 self.gui.update_menu()
 
+            cancel_event = getattr(self, "cancel_event", None)
+            if cancel_event and cancel_event.is_set():
+                self._task_cancelled = True
+                return None, -signal.SIGINT, False, False, False, False
+
+            self.save_state(task.name, {"pid": 0, "last_run_status": "running"})
             try:
                 proc = task.run(cmd_args, stdout=PIPE, stderr=STDOUT)
+            except SourcePreconditionError as error:
+                logging.error("%s", error)
+                task_log(str(error))
+                if self.gui:
+                    self.gui.icon = Image.open(PROG_ICON_PATH).convert("RGBA")
+                    self.gui.update_menu()
+                return None, -1, False, False, False, False
             except OSError:
                 logging.error("Unable to start Restic for task %s", task.name)
                 task_log("Unable to start Restic.")
                 if self.gui:
                     self.gui.icon = Image.open(PROG_ICON_PATH).convert("RGBA")
                     self.gui.update_menu()
-                return None, -1
+                return None, -1, False, False, False, False
+
             last_line = None
+            transient_error = False
+            permanent_error = False
+            timed_out = False
+            output_queue = Queue(maxsize=256)
+            output_done = object()
+            reader = None
 
-            self.save_state(task.name, {"pid": proc.pid})
+            def read_output():
+                try:
+                    for output_line in proc.stdout:
+                        output_queue.put(output_line)
+                except OSError as error:
+                    output_queue.put(error)
+                finally:
+                    close_output = getattr(proc.stdout, "close", None)
+                    if close_output:
+                        try:
+                            close_output()
+                        except OSError:
+                            pass
+                    output_queue.put(output_done)
 
-            task_log("Restic output:\n ")
+            try:
+                self._set_active_process(proc)
+                self.save_state(task.name, {"pid": proc.pid})
+                task_log("Restic output:\n ")
+                reader = Thread(target=read_output, name=f"output-{task.name}", daemon=True)
+                reader.start()
+                last_output_at = time.monotonic()
 
-            for line in proc.stdout:
-                line = line.decode("utf-8", errors="replace") if isinstance(line, bytes) else line
-                if not log_filter or not log_filter.match(line):
-                    task_log(line.strip())
-                    last_line = line.strip()
+                while True:
+                    process_running = not hasattr(proc, "poll") or proc.poll() is None
+                    if os.name == "posix" and isinstance(proc, Popen):
+                        process_running = _process_group_is_running(proc.pid)
+                    if cancel_event and cancel_event.is_set():
+                        self._cancel_active_process()
+                    elapsed = time.monotonic() - last_output_at
+                    if idle_timeout and elapsed >= idle_timeout and process_running:
+                        timed_out = True
+                        self._terminate_active_process(cancelled=False)
 
-            ret = proc.wait()
+                    wait_time = 0.25
+                    if idle_timeout:
+                        wait_time = min(wait_time, max(0, idle_timeout - elapsed))
+                    try:
+                        line = output_queue.get(timeout=wait_time)
+                    except Empty:
+                        continue
+                    if line is output_done:
+                        break
+                    if isinstance(line, OSError):
+                        logging.warning(
+                            "Could not read output from task %s (%s)",
+                            task.name,
+                            type(line).__name__,
+                        )
+                        continue
 
-            task_log(f" \nRestic exit code: {ret}\n ")
+                    line = line.decode("utf-8", errors="replace") if isinstance(line, bytes) else line
+                    last_output_at = time.monotonic()
+                    if "fatal:" in line.casefold():
+                        transient_error |= _is_transient_restic_error(line)
+                    permanent_error |= _is_permanent_restic_error(line)
+                    if not log_filter or not log_filter.match(line):
+                        task_log(line.strip())
+                        last_line = line.strip()
 
-            # Restore tray icon to normal icon
-            if self.gui:
-                self.gui.icon = Image.open(PROG_ICON_PATH).convert("RGBA")
-                self.gui.update_menu()
+                ret = proc.wait()
+                task_log(f" \nRestic exit code: {ret}\n ")
+                return (
+                    last_line,
+                    ret,
+                    True,
+                    timed_out,
+                    transient_error,
+                    permanent_error,
+                )
+            finally:
+                process_running = isinstance(proc, Popen) and proc.poll() is None
+                if os.name == "posix" and isinstance(proc, Popen):
+                    process_running = _process_group_is_running(proc.pid)
+                if process_running:
+                    self._terminate_active_process(cancelled=False)
+                self._set_active_process(None)
+                if reader:
+                    reader.join(timeout=1)
+                if self.gui:
+                    self.gui.icon = Image.open(PROG_ICON_PATH).convert("RGBA")
+                    self.gui.update_menu()
 
-            return last_line, ret
-
-        last_line, ret = try_run()
+        last_line, ret, process_started, timed_out, transient_error, permanent_error = try_run()
 
         # This naive method could be a problem, we should check the lock time ourselves
         # see https://github.com/restic/restic/pull/2391
         if ret == 1 and last_line and "remove stale locks" in last_line:
             logging.warning("task failed because of a stale lock. attempting unlock...")
-            if try_run(["unlock"])[1] == 0:
-                last_line, ret = try_run()
+            (
+                _unlock_line,
+                unlock_ret,
+                _unlock_started,
+                _unlock_timed_out,
+                _unlock_transient,
+                _unlock_permanent,
+            ) = try_run(["unlock"])
+            if unlock_ret == 0:
+                (
+                    last_line,
+                    ret,
+                    process_started,
+                    timed_out,
+                    transient_error,
+                    permanent_error,
+                ) = try_run()
+
+        retry_number = 0
+        while (
+            retry_number < retry_attempts
+            and ret == 1
+            and process_started
+            and not timed_out
+            and not self._task_cancelled
+            and _is_backup_task(task)
+            and not _has_dry_run(task)
+            and transient_error
+            and not permanent_error
+        ):
+            delay = min(retry_delay * (2**retry_number), 120)
+            retry_number += 1
+            logging.warning(
+                "Transient Restic network error for task %s; retry %d/%d in %d seconds",
+                task.name,
+                retry_number,
+                retry_attempts,
+                delay,
+            )
+            task_log(
+                f"Transient network error; retry {retry_number}/{retry_attempts} "
+                f"in {delay} seconds."
+            )
+            self.save_state(task.name, {"pid": 0, "last_run_status": "retrying"})
+            if self._wait_for_retry(delay):
+                self._task_cancelled = True
+                ret = -signal.SIGINT
+                process_started = True
+                break
+            (
+                last_line,
+                ret,
+                process_started,
+                timed_out,
+                transient_error,
+                permanent_error,
+            ) = try_run()
 
         task.set_last_run()
         if log_fd:
@@ -548,21 +1569,59 @@ class ServiceHandler(BaseHandler):
                 logging.warning("Could not finish private task log")
                 log_fd = None
 
-        if ret == 0:
+        if timed_out:
+            run_status = "timed_out"
+        elif self._task_cancelled:
+            run_status = "cancelled"
+        else:
+            run_status = _classify_task_result(task, ret, process_started=process_started)
+        finished_at = time.time()
+        if run_status == "timed_out":
+            status_txt = f"task {task.name} timed out due to inactivity."
+        elif run_status == "cancelled":
+            status_txt = f"task {task.name} was cancelled."
+        elif run_status == "partial":
+            status_txt = f"task {task.name} finished with some warnings..."
+        elif run_status == "interrupted":
+            status_txt = f"task {task.name} was interrupted."
+        elif ret == 0:
             status_txt = f"task {task.name} finished successfully."
             self.prune_old_logs(task)
-        elif ret == 3 and "backup" in task.command:
-            status_txt = f"task {task.name} finished with some warnings..."
         else:
             status_txt = f"task {task.name} FAILED with exit code: {ret} !"
             if log_file.exists():
                 logging.error(f"Check log file: {log_file}")
 
-        self.save_state(task.name, {"last_run": time.time(), "exit_code": ret, "pid": 0})
+        state_values = {
+            "started": 0,
+            "pid": 0,
+            "last_run": finished_at,
+            "exit_code": ret,
+            "last_run_finished": finished_at,
+            "last_run_duration": max(0, finished_at - started_at),
+            "last_run_status": run_status,
+            "last_completed_status": run_status,
+            "last_completed_exit_code": ret,
+            "last_completed_duration": max(0, finished_at - started_at),
+        }
+        if _is_successful_backup(task, run_status):
+            state_values["last_successful_backup"] = finished_at
+            state_values["stale_notified"] = ""
+        self.save_state(task.name, state_values)
         self.set_status(status_txt)
-        if task["notifications"] and ret == 0:
+        if run_status == "partial":
+            event = "partial"
+        elif run_status != "success":
+            event = "error"
+        elif _is_successful_backup(task, run_status):
+            event = "success"
+        else:
+            event = None
+        if event:
+            self.send_external_notifications(task, event, status_txt)
+        if task["notifications"] and ret == 0 and run_status not in {"cancelled", "timed_out"}:
             self.notify(status_txt)
-        if task["notifications"] and ret != 0:
+        if task["notifications"] and (ret != 0 or run_status in {"cancelled", "timed_out"}):
             self.notify(
                 "See the private task log for details." if log_fd else "Private task log unavailable.",
                 status_txt,
@@ -575,6 +1634,7 @@ class ServiceHandler(BaseHandler):
         self.running = True
         self.status = None
         self.gui = None
+        self.cancel_event.clear()
 
         self.save_state("__prestic__", {"pid": os.getpid()})
         self.set_status("service started")
@@ -604,12 +1664,33 @@ class ServiceHandler(BaseHandler):
 
             def tasks_menu():
                 for task in self.tasks:
+                    status = task_status(task, self.state)
+                    activity = (
+                        f"{status['activity'].title()} for "
+                        f"{_format_duration(status['active_duration'])}"
+                        if status["activity"] in {"running", "starting", "retrying"}
+                        else status["attempt_status"]
+                    )
                     task_menu = pystray.Menu(
                         pystray.MenuItem(task.description, lambda: 1),
                         pystray.Menu.SEPARATOR,
+                        pystray.MenuItem(f"Status: {activity}", lambda: 1),
+                        pystray.MenuItem(
+                            f"Last completed: {status['completed_status']} "
+                            f"{time_diff(datetime.fromtimestamp(status['completed_at'])) if status['completed_at'] else 'never'} "
+                            f"({_format_duration(status['completed_duration'])})",
+                            lambda: 1,
+                        ),
+                        pystray.MenuItem(
+                            f"Last successful backup: "
+                            f"{time_diff(datetime.fromtimestamp(status['successful_backup_at'])) if status['successful_backup_at'] else 'never'}",
+                            lambda: 1,
+                        ),
+                        pystray.MenuItem(f"Freshness: {status['freshness']}", lambda: 1),
+                        pystray.Menu.SEPARATOR,
                         pystray.MenuItem(f"Next run: {time_diff(task.next_run)}", lambda: 1),
                         pystray.MenuItem(
-                            f"Last run: {time_diff(task.last_run)}", make_cb(on_log_click, task)
+                            f"Last log: {time_diff(task.last_run)}", make_cb(on_log_click, task)
                         ),
                         pystray.Menu.SEPARATOR,
                         pystray.MenuItem("Run Now", make_cb(on_run_now_click, task)),
@@ -633,18 +1714,19 @@ class ServiceHandler(BaseHandler):
             logging.warning(f"proc_gui error: {type(e).__name__} '{e}'")
 
         while self.running:
-            time.sleep(60)
+            self.cancel_event.wait(60)
 
     def stop(self, rc=0):
         logging.info("shutting down...")
-        try:
-            self.running = False
-            if self.gui:
-                self.gui.visible = False
-            if self.webui_server:
-                self.webui_server.shutdown()
-        finally:
-            os._exit(rc)
+        self.running = False
+        self._cancel_active_process()
+        if self.gui:
+            self.gui.visible = False
+        if self.webui_server:
+            Thread(target=self.webui_server.shutdown, daemon=True).start()
+        if not self._task_finished.wait(self.shutdown_grace_seconds + 5):
+            logging.error("Active backup did not finish cleanup after process termination")
+        os._exit(rc)
 
 
 class KeyringHandler(BaseHandler):
@@ -678,6 +1760,9 @@ class CommandHandler(BaseHandler):
             logging.info(f"profile: {profile.name} ({profile.description})")
             try:
                 exit(profile.run(args).wait())
+            except SourcePreconditionError as error:
+                logging.error("%s", error)
+                exit(-1)
             except OSError as e:
                 logging.error(f"unable to start restic: {e}")
         else:
@@ -822,6 +1907,8 @@ class WebRequestHandler(BaseHTTPRequestHandler):
 
     profiles = {}
     snapshots_cache = {}
+    state = ConfigParser()
+    service_status = None
 
     def gen_table(self, rows, header=None):
         content = "<table>"
@@ -835,13 +1922,62 @@ class WebRequestHandler(BaseHTTPRequestHandler):
 
     def route_home(self):
         table = []
-        repos = []
+        now = time.time()
+        running_tasks = []
         for p in self.profiles.values():
-            if p["repository"] and p["repository"] not in repos:
-                table.append([p["name"], p["description"], p["repository"], _web_link(f"/{_web_component(p['name'])}", "snapshots")])
-                repos.append(p["repository"])
-        header = f"<h3>Service status: Idle</h3>"
-        return (200, header + self.gen_table(table, ["Name", "Description", "Repository", "Actions"]))
+            if not p["repository"]:
+                continue
+            status = task_status(p, self.state, now)
+            if status["activity"] in {"running", "starting", "retrying"}:
+                running_tasks.append(p.name)
+            activity = (
+                f"{status['activity']} for {_format_duration(status['active_duration'])}"
+                if status["activity"] in {"running", "starting", "retrying"}
+                else f"{status['activity']}; last attempt {status['attempt_status']}"
+            )
+            completed = (
+                f"{status['completed_status']} at "
+                f"{_format_status_time(status['completed_at'], now)} "
+                f"({_format_duration(status['completed_duration'])})"
+            )
+            successful = _format_status_time(status["successful_backup_at"], now)
+            table.append(
+                [
+                    p["name"],
+                    p["description"],
+                    activity,
+                    completed,
+                    successful,
+                    status["freshness"],
+                    p["repository"],
+                    _web_link(f"/{_web_component(p['name'])}", "snapshots"),
+                ]
+            )
+        service_status = self.service_status
+        if service_status is None:
+            service_status = (
+                f"Running task(s): {', '.join(running_tasks)}"
+                if running_tasks
+                else "No task currently running"
+            )
+        header = f"<h3>Service status: {_web_cell(service_status)}</h3>"
+        return (
+            200,
+            header
+            + self.gen_table(
+                table,
+                [
+                    "Name",
+                    "Description",
+                    "Activity",
+                    "Last completed run",
+                    "Last successful backup",
+                    "Freshness",
+                    "Repository",
+                    "Actions",
+                ],
+            ),
+        )
 
     def route_snapshots(self, profile_name):
         if not (profile := self.profiles.get(profile_name)):
@@ -1060,10 +2196,49 @@ def parse_size(size):
     return 0
 
 
+def parse_duration(duration):
+    if duration is None or str(duration).strip() == "":
+        return None
+    match = re.fullmatch(r"\s*(\d+)\s*([a-zA-Z]*)\s*", str(duration))
+    if not match:
+        raise ValueError("value must be a non-negative duration")
+    units = {
+        "": 1,
+        "s": 1,
+        "sec": 1,
+        "second": 1,
+        "seconds": 1,
+        "m": 60,
+        "min": 60,
+        "minute": 60,
+        "minutes": 60,
+        "h": 3600,
+        "hr": 3600,
+        "hour": 3600,
+        "hours": 3600,
+        "d": 86400,
+        "day": 86400,
+        "days": 86400,
+        "w": 604800,
+        "week": 604800,
+        "weeks": 604800,
+    }
+    value, unit = match.groups()
+    unit = unit.lower()
+    if unit not in units:
+        raise ValueError("unsupported duration unit; use seconds, minutes, hours, days or weeks")
+    value = int(value)
+    if value == 0:
+        return None
+    return value * units[unit]
+
+
 def main(argv=None):
     parser = ArgumentParser(description="Prestic Backup Manager (for restic)")
     parser.add_argument("-c", "--config", default=None, help="config file")
     parser.add_argument("-p", "--profile", default="default", help="profile to use")
+    parser.add_argument("--status", action="store_true", help="show task status and backup freshness")
+    parser.add_argument("--status-json", action="store_true", help="emit task status as JSON")
     parser.add_argument("--service", const=True, action="store_const", help="start service")
     parser.add_argument("--keyring", const=True, action="store_const", help="keyring management")
     parser.add_argument("command", nargs="*", help="restic command to run...")
@@ -1071,6 +2246,10 @@ def main(argv=None):
 
     logging.basicConfig(format="[%(levelname)s] %(message)s", level=logging.INFO)
 
+    if args.status or args.status_json:
+        handler = BaseHandler(args.config)
+        handler.dump_status(as_json=args.status_json)
+        return
     if args.service:
         handler = ServiceHandler(args.config)
     elif args.keyring:

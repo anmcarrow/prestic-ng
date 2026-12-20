@@ -61,6 +61,7 @@ args =
     /path/to/Documents
     --exclude=*.tmp
 schedule = daily at 02:00
+required-paths = /path/to/Documents
 prune-logs-after = 14
 ```
 
@@ -76,15 +77,69 @@ Restic and `flag.NAME` supplies a global Restic flag.
 
 Other supported settings include `password`, `password-command`,
 `password-keyring`, `executable`, `notifications`, `verbose`, `option`,
-`cache-dir`, `limit-upload`, `limit-download`, and `webui-timeout`.
+`cache-dir`, `limit-upload`, `limit-download`, `webui-timeout`,
+`required-paths`, `required-mountpoints`, `required-markers`, and
+`stale-after`, `retry-attempts`, `retry-delay`, and `idle-timeout`. Set
+`stale-after` to a duration such as `7d` or `12h` to mark a backup stale; it is
+disabled when omitted or set to `0`. `missed-run-window` controls how long an
+overdue scheduled run remains eligible; it defaults to `24h`, and `0` allows a
+single catch-up run regardless of age.
+`notifications` controls desktop notifications. External notification events
+are selected with `notification-events` (`success`, `partial`, `error`, and
+`stale`); webhook, SMTP, and sendmail destinations are configured separately.
+Webhook requests use the system-configured HTTP proxy, accept HTTP or HTTPS
+URLs, and do not follow redirects. SMTP uses STARTTLS by default; SMTP
+authentication requires TLS. Passwords and webhook bearer tokens are read from
+the system keyring, not the profile file.
+For implicit-TLS SMTP, set `smtp-ssl = true` and
+`smtp-starttls = false`.
+Use `required-paths`, `required-mountpoints`, and `required-markers` to validate
+backup sources before Restic starts. These checks are opt-in and do not add
+paths to the Restic command; list the same sources in `args` as needed. A
+missing or inaccessible required path, unmounted directory, or missing marker
+fails the backup instead of silently archiving an empty mount directory.
+Configured required sources are all mandatory; PRestic does not silently skip
+optional sources.
+Backups retry up to five times for recognized transient network errors only.
+`retry-attempts` defaults to `5` (set `0` to disable retries), and
+`retry-delay` sets the initial exponential backoff in seconds (default `10`,
+capped at `120`). Partial backups, authentication or configuration failures,
+checks and user cancellations are not retried. `idle-timeout` defaults to
+`30m` and limits silence between Restic output lines during backups; it is not
+an overall runtime limit. Set it to `0` to disable the timeout. A valid backup
+that produces no output for longer than this interval can be terminated.
+Stopping the service requests graceful termination of the Restic process tree
+and force-terminates remaining processes after `30` seconds.
 `cpu-priority` is applied on Windows. The currently declared `io-priority`
 and `wait-for-lock` settings do not have an implementation; use appropriate
 Restic arguments where applicable.
 
+For example, configure a webhook and an authenticated SMTP destination with:
+
+```ini
+[documents]
+notification-events = success partial error stale
+webhook-url = https://hooks.example.test/backup
+webhook-keyring = backup-webhook-token
+notification-email-from = prestic@example.test
+notification-email-to = ops@example.test
+smtp-host = mail.example.test
+smtp-username = prestic
+smtp-password-keyring = backup-smtp-password
+```
+
+Store keyring entries with `prestic --keyring set backup-webhook-token` and
+`prestic --keyring set backup-smtp-password`. Alternatively, configure
+`sendmail-command` as an argument list and omit the SMTP settings. Notification
+delivery failures are logged without exposing message contents or credentials.
+
 Schedules include `daily at 02:00`, `weekly at 02:00`, `monthly at 02:00`,
-`mon,tue at 02:00`, and `hourly`. The scheduler runs while the service is
-running. Missed-run handling and some hour-boundary cases are limited; verify
-the next run shown in the tray for your schedule.
+`mon,tue at 02:00`, and `hourly`. Invalid expressions fail during config load.
+Schedules use local wall-clock time: repeated times during the autumn DST
+transition run once at their first occurrence, while nonexistent spring
+transition times are skipped. After sleep or downtime, each task runs at most
+once if its scheduled time is within `missed-run-window`; older missed runs are
+skipped rather than replayed. The scheduler runs while the service is running.
 
 ## Usage
 
@@ -101,6 +156,12 @@ prestic --service
 
 # Start the service through the GUI entry point
 prestic-gui
+
+# Show task status and backup freshness without starting the service
+prestic --status
+
+# Emit the same status in machine-readable JSON
+prestic --status-json
 ```
 
 The `--` separator lets Restic options pass through the PRestic argument
@@ -118,13 +179,13 @@ passwords in command arguments or shared configuration.
 
 While the service is running, the interface is available at
 `http://127.0.0.1:8711/`. It lists profiles and snapshots, browses snapshot
-contents, downloads files and shows differences between snapshots.
+contents, downloads files, shows differences between snapshots, and displays
+live task activity, last completed runs and backup freshness.
 
 **The interface has no authentication.** Other users and processes on the
 same machine can access it with the permissions of PRestic. Do not expose it
 through a network proxy. Host and Origin checks do not authenticate local
-users. The home page currently displays a fixed `Idle` label rather than a
-live task status.
+users.
 
 Web UI Restic operations stop after 1800 seconds without output by default;
 active transfers have no overall time limit. Set `webui-timeout` in a profile
@@ -141,6 +202,13 @@ directory itself are not changed, so protect its target and parent directories.
 Linked status and log files are written through the link and their target file
 permissions are restricted. Hard-linked status and log files are rejected on
 POSIX. On Windows, access depends on ACLs.
+
+The status file keeps an active run, the latest completed run and the last
+successful full backup separately. A Restic backup exit code of 3 is recorded
+as partial; checks, other commands and `backup --dry-run` do not advance the
+successful-backup timestamp. If startup finds a leftover running marker, it
+records the run as interrupted and clears the saved PID without signaling that
+process.
 
 Task logs may contain complete Restic output, including sensitive data. Protect
 them and their backups accordingly. If a private log cannot be opened or
@@ -175,6 +243,20 @@ release preparation and limitations, see the
 [MIT](https://github.com/anmcarrow/prestic-ng/blob/dev/LICENSE).
 
 ## Changelog
+
+### 0.1.2
+
+- Tracks each task's active and completed result separately from the last
+  successful full backup; exposes backup freshness and machine-readable
+  `--status-json` output.
+- Adds configurable external success, partial, error, and stale notifications
+  through webhooks, SMTP, or sendmail.
+- Hardens scheduled-run handling across missed runs and daylight-saving
+  transitions, and validates configured required source paths, mountpoints,
+  and marker files before backup.
+- Retries recognized transient network failures with capped exponential
+  backoff; adds backup output-inactivity timeouts and process-tree cancellation
+  during service shutdown.
 
 ### 0.1.0
 
