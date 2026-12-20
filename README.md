@@ -1,4 +1,6 @@
-# PRestic
+![](./assets/logo.png)
+
+# PRestic-NG
 
 [![Package build](https://github.com/anmcarrow/prestic-ng/actions/workflows/build.yml/badge.svg?branch=dev)](https://github.com/anmcarrow/prestic-ng/actions/workflows/build.yml?query=branch%3Adev)
 [![Tests](https://github.com/anmcarrow/prestic-ng/actions/workflows/ci.yml/badge.svg?branch=dev)](https://github.com/anmcarrow/prestic-ng/actions/workflows/ci.yml?query=branch%3Adev)
