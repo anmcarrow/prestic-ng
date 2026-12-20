@@ -46,4 +46,4 @@ where = ["."]
 include = ["prestic*"]
 
 [tool.setuptools.package-data]
-prestic = ["icon.png", "icon-run.png"]
+prestic = ["icon.png", "icon-run.png", "icon-err.png"]

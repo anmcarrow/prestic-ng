@@ -47,7 +47,7 @@ jobs:
           uv pip install --python "$RUNNER_TEMP/prestic-wheel/bin/python" dist/*.whl
           cd "$RUNNER_TEMP"
           "$RUNNER_TEMP/prestic-wheel/bin/prestic" --help
-          "$RUNNER_TEMP/prestic-wheel/bin/python" -c 'from importlib.resources import files; assert all(files("prestic").joinpath(name).is_file() for name in ("icon.png", "icon-run.png"))'
+          "$RUNNER_TEMP/prestic-wheel/bin/python" -c 'from importlib.resources import files; assert all(files("prestic").joinpath(name).is_file() for name in ("icon.png", "icon-run.png", "icon-err.png"))'
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: python-package-distributions

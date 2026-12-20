@@ -35,4 +35,4 @@ jobs:
           uv pip install --python "$RUNNER_TEMP/prestic-wheel/bin/python" dist/*.whl
           cd "$RUNNER_TEMP"
           "$RUNNER_TEMP/prestic-wheel/bin/prestic" --help
-          "$RUNNER_TEMP/prestic-wheel/bin/python" -c 'from importlib.resources import files; assert all(files("prestic").joinpath(name).is_file() for name in ("icon.png", "icon-run.png"))'
+          "$RUNNER_TEMP/prestic-wheel/bin/python" -c 'from importlib.resources import files; assert all(files("prestic").joinpath(name).is_file() for name in ("icon.png", "icon-run.png", "icon-err.png"))'
