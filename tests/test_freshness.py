@@ -5,11 +5,12 @@ import tempfile
 import unittest
 from configparser import ConfigParser
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from prestic.prestic import (
     BaseHandler,
     Profile,
+    ServiceHandler,
     WebRequestHandler,
     main,
     parse_duration,
@@ -18,6 +19,38 @@ from prestic.prestic import (
 
 
 class FreshnessTests(unittest.TestCase):
+    def test_tray_failure_icon_persists_until_failed_task_succeeds(self):
+        state = ConfigParser()
+        state.read_string(
+            "[backup]\nlast_completed_status = failed\n"
+            "\n[check]\nlast_completed_status = success\n"
+        )
+        handler = ServiceHandler.__new__(ServiceHandler)
+        handler.state = state
+        handler.tasks = [
+            Profile("backup", {"command": ["backup"]}),
+            Profile("check", {"command": ["check"]}),
+        ]
+        handler.gui = Mock()
+        handler.gui.icon = None
+        handler.icons = {name: object() for name in ("norm", "busy", "fail")}
+        handler.status = "no scheduled task"
+
+        handler.set_status("no scheduled task")
+        self.assertIs(handler.gui.icon, handler.icons["fail"])
+
+        handler.set_status("running task check", busy=True)
+        self.assertIs(handler.gui.icon, handler.icons["busy"])
+
+        state["backup"]["last_completed_status"] = "success"
+        state["backup"]["last_run_status"] = "interrupted"
+        handler.set_status("no scheduled task")
+        self.assertIs(handler.gui.icon, handler.icons["fail"])
+
+        state["backup"]["last_run_status"] = "success"
+        handler.set_status("no scheduled task")
+        self.assertIs(handler.gui.icon, handler.icons["norm"])
+
     def test_duration_threshold_parsing(self):
         self.assertEqual(parse_duration("90"), 90)
         self.assertEqual(parse_duration("2h"), 7200)
