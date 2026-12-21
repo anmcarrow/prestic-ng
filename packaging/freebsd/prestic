@@ -1,0 +1,25 @@
+#!/bin/sh
+#
+# PROVIDE: prestic
+# REQUIRE: NETWORKING
+# KEYWORD: shutdown
+
+. /etc/rc.subr
+
+name=prestic
+rcvar=prestic_enable
+load_rc_config "$name"
+: ${prestic_enable:=NO}
+
+pidfile=/var/run/prestic.pid
+command=/usr/sbin/daemon
+procname=/usr/sbin/daemon
+start_precmd=prestic_check_config
+command_args="-f -r -P ${pidfile} -o /var/log/prestic-service.log -u prestic /usr/bin/env HOME=/var/db/prestic PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin /usr/local/libexec/prestic/venv/bin/prestic --headless --service --config /usr/local/etc/prestic/config.ini --data-dir /var/db/prestic"
+
+prestic_check_config()
+{
+    /usr/bin/su -m prestic -c '/usr/local/libexec/prestic/venv/bin/prestic --check-config --config /usr/local/etc/prestic/config.ini --data-dir /var/db/prestic'
+}
+
+run_rc_command "$1"

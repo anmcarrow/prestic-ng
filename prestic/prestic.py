@@ -18,6 +18,7 @@ import errno
 import smtplib
 import ssl
 import subprocess
+import uuid
 from argparse import ArgumentParser
 from configparser import ConfigParser, Error as ConfigParserError
 from copy import deepcopy
@@ -472,6 +473,86 @@ def _atomic_write_private_text(path, text):
                 pass
 
 
+_TASK_CONTROL_ID = re.compile(r"[0-9a-f]{32}\Z")
+
+
+def request_task_control(status_path, task_name, action):
+    if not isinstance(action, str) or action not in {"run", "stop"}:
+        raise ValueError(f"unsupported task action: {action}")
+    if not isinstance(task_name, str) or not task_name:
+        raise ValueError("task name must be a non-empty string")
+
+    state = ConfigParser()
+    try:
+        with Path(status_path).open(encoding="utf-8") as status_file:
+            state.read_file(status_file)
+    except FileNotFoundError as error:
+        raise RuntimeError("The background service is not running") from error
+
+    service_state = state["__prestic__"] if state.has_section("__prestic__") else None
+    pid = _state_number(service_state, "pid")
+    control_token = (
+        service_state.get("control_token", raw=True, fallback="")
+        if service_state
+        else ""
+    )
+    if not pid or not pid.is_integer() or not control_token:
+        raise RuntimeError("Restart the background service to enable TUI controls")
+    if not _process_is_running(int(pid)):
+        raise RuntimeError("The background service is not running")
+
+    request_id = uuid.uuid4().hex
+    control_dir = Path(status_path).parent / "control"
+    _ensure_private_directory(control_dir)
+    if control_dir.is_symlink():
+        raise OSError("Task control directory must not be a symbolic link")
+    request = {
+        "id": request_id,
+        "action": action,
+        "task": task_name,
+        "service_pid": int(pid),
+        "control_token": control_token,
+        "created_at": time.time(),
+    }
+    _atomic_write_private_text(
+        control_dir / f"request-{request_id}.json",
+        json.dumps(request, separators=(",", ":")),
+    )
+    return request_id
+
+
+def _read_task_control_json(path):
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    if path.is_symlink():
+        raise ValueError("linked task control file")
+    fd = os.open(path, flags)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > 4096:
+            raise ValueError("invalid task control file")
+        with os.fdopen(fd, encoding="utf-8") as file:
+            fd = None
+            return json.loads(file.read(4097))
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+def read_task_control_result(status_path, request_id):
+    if not isinstance(request_id, str) or not _TASK_CONTROL_ID.fullmatch(request_id):
+        raise ValueError("invalid task control request id")
+
+    response_path = Path(status_path).parent / "control" / f"response-{request_id}.json"
+    try:
+        response = _read_task_control_json(response_path)
+    except FileNotFoundError:
+        return None
+    if not isinstance(response, dict) or not isinstance(response.get("message"), str):
+        raise ValueError("invalid task control response")
+    response_path.unlink()
+    return response
+
+
 def _is_backup_task(task):
     return "backup" in (getattr(task, "command", []) or [])
 
@@ -710,6 +791,12 @@ def task_status(task, state, now=None):
                 completed_status = "partial"
             else:
                 completed_status = "success" if exit_code == 0 else "failed"
+    last_run_finished = _state_number(section, "last_run_finished")
+    completion_marker = max(completed_at or 0, last_run_finished or 0)
+    if started is not None and completion_marker >= started:
+        started = None
+        if attempt_status in {"starting", "running", "retrying"}:
+            attempt_status = completed_status or "interrupted"
     if started is not None and pid is None:
         if attempt_status == "retrying":
             activity = "retrying"
@@ -976,6 +1063,13 @@ class ServiceHandler(BaseHandler):
 
     def __init__(self, config_file=None, *, headless=False):
         self.cancel_event = Event()
+        self._task_cancel_event = Event()
+        self._scheduler_event = Event()
+        self._control_event = Event()
+        self._active_task_lock = Lock()
+        self._active_task_name = None
+        self._pending_manual_tasks = []
+        self._control_token = uuid.uuid4().hex
         self._active_process_lock = Lock()
         self._termination_lock = Lock()
         self._active_process = None
@@ -1006,6 +1100,35 @@ class ServiceHandler(BaseHandler):
             cancel_event.set()
         self._terminate_active_process(cancelled=True)
 
+    def cancel_task(self, task_name):
+        with self._active_task_lock:
+            if self._active_task_name != task_name:
+                return False
+            self._task_cancel_event.set()
+            self._task_cancelled = True
+            return True
+
+    def _queue_manual_task(self, task):
+        with self._active_task_lock:
+            if self._active_task_name == task.name:
+                return False, f"{task.name} is already running"
+            if task.name in self._pending_manual_tasks:
+                return False, f"{task.name} is already queued"
+            self._pending_manual_tasks.append(task.name)
+        self._scheduler_event.set()
+        return True, f"Run queued for {task.name}"
+
+    def _next_manual_task(self):
+        with self._active_task_lock:
+            while self._pending_manual_tasks:
+                task_name = self._pending_manual_tasks[0]
+                task = next((task for task in self.tasks if task.name == task_name), None)
+                if task:
+                    return task
+                self._pending_manual_tasks.pop(0)
+                logging.warning("Queued task %s no longer exists", task_name)
+            return None
+
     def _terminate_active_process(self, *, cancelled):
         lock = getattr(self, "_termination_lock", None)
         if lock:
@@ -1023,10 +1146,112 @@ class ServiceHandler(BaseHandler):
 
     def _wait_for_retry(self, seconds):
         cancel_event = getattr(self, "cancel_event", None)
-        if cancel_event:
-            return cancel_event.wait(seconds)
-        time.sleep(seconds)
-        return False
+        task_cancel_event = getattr(self, "_task_cancel_event", None)
+        deadline = time.monotonic() + seconds
+        while True:
+            if (
+                cancel_event and cancel_event.is_set()
+                or task_cancel_event and task_cancel_event.is_set()
+            ):
+                return True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            wait_time = min(remaining, 0.1)
+            if cancel_event:
+                cancel_event.wait(wait_time)
+            elif task_cancel_event:
+                task_cancel_event.wait(wait_time)
+            else:
+                time.sleep(wait_time)
+
+    def _write_task_control_response(self, request_id, success, message):
+        control_dir = Path(PROG_HOME) / "control"
+        _ensure_private_directory(control_dir)
+        _atomic_write_private_text(
+            control_dir / f"response-{request_id}.json",
+            json.dumps(
+                {"success": success, "message": message},
+                separators=(",", ":"),
+            ),
+        )
+
+    def _process_task_control_request(self, request_path):
+        request_id = request_path.stem.removeprefix("request-")
+        if not _TASK_CONTROL_ID.fullmatch(request_id):
+            request_path.unlink(missing_ok=True)
+            return
+        if request_path.is_symlink():
+            request_path.unlink(missing_ok=True)
+            logging.warning("Ignoring linked task control request")
+            return
+
+        try:
+            request = _read_task_control_json(request_path)
+            if not isinstance(request, dict):
+                raise ValueError("request must be an object")
+        except FileNotFoundError:
+            return
+        except (OSError, ValueError) as error:
+            logging.warning("Ignoring invalid task control request (%s)", type(error).__name__)
+            self._write_task_control_response(
+                request_id, False, "Invalid task control request"
+            )
+            request_path.unlink(missing_ok=True)
+            return
+
+        # Claim the request before executing it, so a failed response cannot replay it.
+        request_path.unlink()
+        now = time.time()
+        created_at = request.get("created_at")
+        if (
+            request.get("id") != request_id
+            or request.get("service_pid") != os.getpid()
+            or request.get("control_token") != self._control_token
+            or not isinstance(created_at, (int, float))
+            or not isfinite(created_at)
+            or created_at < now - 30
+            or created_at > now + 5
+        ):
+            success, message = False, "Request expired or belongs to another service"
+        else:
+            action = request.get("action")
+            task_name = request.get("task")
+            task = next(
+                (task for task in self.tasks if task.name == task_name),
+                None,
+            )
+            if task is None:
+                success, message = False, "Task is not configured in this service"
+            elif action == "run":
+                success, message = self._queue_manual_task(task)
+            elif action == "stop":
+                success = self.cancel_task(task.name)
+                message = (
+                    f"Stop requested for {task.name}"
+                    if success
+                    else f"{task.name} is not running"
+                )
+            else:
+                success, message = False, "Unsupported task action"
+
+        self._write_task_control_response(request_id, success, message)
+
+    def proc_control(self):
+        control_dir = Path(PROG_HOME) / "control"
+        while self.running:
+            try:
+                if control_dir.is_symlink():
+                    logging.warning("Ignoring linked task control directory")
+                elif control_dir.is_dir():
+                    for request_path in sorted(control_dir.glob("request-*.json")):
+                        self._process_task_control_request(request_path)
+            except OSError as error:
+                logging.warning(
+                    "Task control polling failed (%s)", type(error).__name__
+                )
+            self._control_event.wait(0.25)
+            self._control_event.clear()
 
     def _has_failed_tasks(self):
         failure_statuses = {"cancelled", "failed", "interrupted", "partial", "timed_out"}
@@ -1246,10 +1471,19 @@ class ServiceHandler(BaseHandler):
             logging.info(f"    > {task.name} will next run {time_diff(task.next_run)}")
 
         while self.running:
+            scheduler_event = getattr(self, "_scheduler_event", None)
+            if scheduler_event:
+                scheduler_event.clear()
             next_task = None
             sleep_time = 60
             try:
+                manual_task = self._next_manual_task()
+                if manual_task:
+                    self.run_task(manual_task)
+                    continue
                 for task in self.tasks:
+                    if self._next_manual_task():
+                        break
                     if not task.next_run:
                         continue
                     scheduled_timestamps = _local_wall_timestamps(task.next_run)
@@ -1258,6 +1492,8 @@ class ServiceHandler(BaseHandler):
                         continue
                     if scheduled_timestamps[0] <= time.time():
                         self.run_scheduled_task(task)
+                    if not task.next_run:
+                        continue
                     if not next_task:
                         next_task = task
                     elif task.next_run and next_task.next_run and task.next_run < next_task.next_run:
@@ -1283,7 +1519,10 @@ class ServiceHandler(BaseHandler):
                     pass
                 # raise e
 
-            time.sleep(min(sleep_time, 10))
+            if scheduler_event:
+                scheduler_event.wait(min(sleep_time, 10))
+            else:
+                time.sleep(min(sleep_time, 10))
 
     def run_scheduled_task(self, task):
         scheduled_for = task.next_run
@@ -1347,10 +1586,31 @@ class ServiceHandler(BaseHandler):
         task_finished = getattr(self, "_task_finished", None)
         if task_finished:
             task_finished.clear()
-        self._task_cancelled = False
+        task_cancel_event = getattr(self, "_task_cancel_event", None)
+        lock = getattr(self, "_active_task_lock", None)
+        if lock:
+            with lock:
+                if task_cancel_event:
+                    task_cancel_event.clear()
+                self._task_cancelled = False
+                self._active_task_name = task.name
+                self._pending_manual_tasks = [
+                    pending for pending in self._pending_manual_tasks
+                    if pending != task.name
+                ]
+        else:
+            self._task_cancelled = False
+            self._active_task_name = task.name
         try:
             self._run_task(task)
         finally:
+            if lock:
+                with lock:
+                    self._active_task_name = None
+                    if task_cancel_event:
+                        task_cancel_event.clear()
+            else:
+                self._active_task_name = None
             if task_finished:
                 task_finished.set()
 
@@ -1392,6 +1652,7 @@ class ServiceHandler(BaseHandler):
             if log_fd:
                 try:
                     log_fd.write(line + "\n")
+                    log_fd.flush()
                 except OSError:
                     logging.warning("Could not write private task log; remaining Restic output will not be recorded")
                     try:
@@ -1415,7 +1676,11 @@ class ServiceHandler(BaseHandler):
                 self.gui.update_menu()
 
             cancel_event = getattr(self, "cancel_event", None)
-            if cancel_event and cancel_event.is_set():
+            task_cancel_event = getattr(self, "_task_cancel_event", None)
+            if (
+                cancel_event and cancel_event.is_set()
+                or task_cancel_event and task_cancel_event.is_set()
+            ):
                 self._task_cancelled = True
                 return None, -signal.SIGINT, False, False, False, False
 
@@ -1474,6 +1739,8 @@ class ServiceHandler(BaseHandler):
                         process_running = _process_group_is_running(proc.pid)
                     if cancel_event and cancel_event.is_set():
                         self._cancel_active_process()
+                    if task_cancel_event and task_cancel_event.is_set():
+                        self._terminate_active_process(cancelled=True)
                     elapsed = time.monotonic() - last_output_at
                     if idle_timeout and elapsed >= idle_timeout and process_running:
                         timed_out = True
@@ -1667,9 +1934,13 @@ class ServiceHandler(BaseHandler):
         self.gui = None
         self.cancel_event.clear()
 
-        self.save_state("__prestic__", {"pid": os.getpid()})
+        self.save_state(
+            "__prestic__",
+            {"pid": os.getpid(), "control_token": self._control_token},
+        )
         self.set_status("service started")
 
+        Thread(target=self.proc_control, name="task-control", daemon=True).start()
         Thread(target=self.proc_scheduler, name="scheduler").start()
         if self.headless:
             self.webui_server = None
@@ -1758,6 +2029,8 @@ class ServiceHandler(BaseHandler):
     def stop(self, rc=0):
         logging.info("shutting down...")
         self.running = False
+        self._control_event.set()
+        self._scheduler_event.set()
         self._cancel_active_process()
         if self.gui:
             self.gui.visible = False

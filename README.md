@@ -48,6 +48,52 @@ python -m pip install prestic-ng
 
 It is not necessary to install Restic into the Python environment.
 
+### FreeBSD and Amazon Linux
+
+Basic headless operation has been verified on FreeBSD 14.3 and Amazon Linux
+2023 (ARM64): installation, tests, local backup and restore, and service task
+control. The graphical tray and interactive TUI have not been verified there.
+Python 3.12 or newer is required; Amazon Linux 2023's default Python 3.9 is
+insufficient. Install `python3.12` and `python3.12-pip` separately. On FreeBSD,
+Pillow may need `jpeg-turbo` and a compiler when installing from PyPI.
+
+The source checkout includes headless service installers. Install Restic
+separately and prepare a configuration file and repository first. The service
+account needs access to the backup sources, repository and credentials; use
+absolute paths and protect password files separately. The installers do not
+initialize repositories or install system packages.
+
+On Amazon Linux 2023, using systemd:
+
+```sh
+sudo bash scripts/deploy-systemd.sh install --version 0.1.2 --config /path/to/config.ini
+sudo systemctl status prestic
+sudo journalctl -u prestic
+```
+
+On FreeBSD, using rc.d and `daemon(8)`:
+
+```sh
+sudo sh scripts/deploy-freebsd.sh install --version 0.1.2 --config /path/to/config.ini
+sudo service prestic status
+sudo service prestic restart
+```
+
+Both helpers support `--dry-run`, `--yes`, `--python PATH`, and `--wheel PATH`
+for a locally built wheel of the specified version. FreeBSD uses the `prestic`
+account, `/usr/local/etc/prestic/config.ini`, `/var/db/prestic`, and the
+root-readable `/var/log/prestic-service.log`. Its service is enabled at boot
+and supervised by `daemon`; logs can contain sensitive data. Configure Restic
+proxy environment variables in the profile when needed. The service runs
+without a tray or web interface.
+
+Remove a deployment with `sudo bash scripts/deploy-systemd.sh remove` or
+`sudo sh scripts/deploy-freebsd.sh remove`. Both preserve configuration, state,
+the service account and backups. The FreeBSD helper has no in-place upgrade:
+remove and reinstall with the new version, passing the existing configuration
+as `--config /usr/local/etc/prestic/config.ini`. Review service permissions
+and test recovery before relying on any deployment.
+
 ## Configuration
 
 The default configuration file is `~/.prestic/config.ini`, or
@@ -237,7 +283,10 @@ uvx --from twine==7.0.0 twine check --strict dist/*
 ```
 
 The package-build workflow validates both distributions and smoke-tests the
-installed wheel. The test workflow runs on Linux, macOS and Windows. The
+installed wheel. The test workflow runs on Linux, macOS, Windows, FreeBSD 14.3
+(VM), and Amazon Linux 2023 (container); FreeBSD and Amazon Linux use x86-64
+and ARM64 guests. FreeBSD CI also exercises rc.d
+installation; the Amazon Linux container does not exercise systemd. The
 dependency-security workflow scans the locked dependencies on pushes, pull
 requests and weekly. Normal pip installations resolve the version ranges in
 `pyproject.toml`; they do not consume `uv.lock`.

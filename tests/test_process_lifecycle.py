@@ -1,3 +1,4 @@
+import json
 import os
 import signal
 import sys
@@ -10,7 +11,14 @@ from threading import Event, Lock, Thread
 from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
 
-from prestic.prestic import Profile, ServiceHandler, _terminate_process_tree, task_status
+from prestic.prestic import (
+    Profile,
+    ServiceHandler,
+    _terminate_process_tree,
+    read_task_control_result,
+    request_task_control,
+    task_status,
+)
 
 
 class ProcessLifecycleTests(unittest.TestCase):
@@ -302,6 +310,152 @@ class ProcessLifecycleTests(unittest.TestCase):
 
         self.assertEqual(status["activity"], "retrying")
         self.assertEqual(status["attempt_status"], "retrying")
+
+    def test_task_control_request_is_queued_for_the_matching_service(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            status_path = Path(temporary, "status.ini")
+            status_path.write_text(
+                f"[__prestic__]\npid={os.getpid()}\ncontrol_token=service-token\n",
+                encoding="utf-8",
+            )
+            task = self.make_task()
+            request_id = request_task_control(status_path, task.name, "run")
+            request_path = Path(temporary, "control", f"request-{request_id}.json")
+
+            handler = ServiceHandler.__new__(ServiceHandler)
+            handler.tasks = [task]
+            handler._control_token = "service-token"
+            handler._scheduler_event = Event()
+            handler._active_task_lock = Lock()
+            handler._active_task_name = None
+            handler._pending_manual_tasks = []
+
+            with patch("prestic.prestic.PROG_HOME", Path(temporary)):
+                handler._process_task_control_request(request_path)
+
+            response_path = Path(temporary, "control", f"response-{request_id}.json")
+            response = json.loads(response_path.read_text(encoding="utf-8"))
+            self.assertTrue(response["success"])
+            self.assertEqual(response["message"], "Run queued for backup")
+            self.assertTrue(handler._scheduler_event.is_set())
+            self.assertIs(handler._next_manual_task(), task)
+            self.assertFalse(request_path.exists())
+            self.assertEqual(read_task_control_result(status_path, request_id), response)
+            self.assertIsNone(read_task_control_result(status_path, request_id))
+
+    def test_manual_run_waits_for_current_task_and_deduplicates(self):
+        handler = self.make_handler()
+        handler._active_task_lock = Lock()
+        handler._active_task_name = None
+        handler._pending_manual_tasks = []
+        handler._task_cancel_event = Event()
+        handler._scheduler_event = Event()
+        handler.running = True
+        handler.check_stale_tasks = Mock()
+        first = self.make_task("first")
+        second = self.make_task("second")
+        handler.tasks = [first, second]
+        started = Event()
+        release = Event()
+        executed = []
+
+        def execute(task):
+            executed.append(task.name)
+            if task.name == "first":
+                started.set()
+                release.wait(5)
+            else:
+                handler.running = False
+
+        handler._run_task = execute
+        self.assertTrue(handler._queue_manual_task(first)[0])
+        scheduler = Thread(target=handler.proc_scheduler)
+        scheduler.start()
+        try:
+            self.assertTrue(started.wait(5))
+            self.assertFalse(handler._queue_manual_task(first)[0])
+            self.assertTrue(handler._queue_manual_task(second)[0])
+            self.assertFalse(handler._queue_manual_task(second)[0])
+            self.assertEqual(executed, ["first"])
+            release.set()
+            scheduler.join(5)
+            self.assertFalse(scheduler.is_alive())
+            self.assertEqual(executed, ["first", "second"])
+        finally:
+            handler.running = False
+            release.set()
+            handler._scheduler_event.set()
+            scheduler.join(5)
+
+    def test_task_control_stop_only_cancels_the_named_active_task(self):
+        handler = self.make_handler()
+        handler._task_cancel_event = Event()
+        handler._active_task_lock = Lock()
+        handler._active_task_name = "backup"
+
+        with patch.object(handler, "_terminate_active_process") as terminate:
+            self.assertFalse(handler.cancel_task("other"))
+            terminate.assert_not_called()
+            self.assertTrue(handler.cancel_task("backup"))
+
+        self.assertTrue(handler._task_cancel_event.is_set())
+        self.assertFalse(handler.cancel_event.is_set())
+        terminate.assert_not_called()
+
+    def test_selected_stop_interrupts_retry_wait(self):
+        handler = self.make_handler()
+        handler._task_cancel_event = Event()
+        handler._active_task_lock = Lock()
+        handler._active_task_name = "backup"
+        result = []
+        worker = Thread(target=lambda: result.append(handler._wait_for_retry(30)))
+        worker.start()
+        try:
+            self.assertTrue(handler.cancel_task("backup"))
+            worker.join(2)
+            self.assertFalse(worker.is_alive())
+            self.assertEqual(result, [True])
+            self.assertFalse(handler.cancel_event.is_set())
+        finally:
+            handler._task_cancel_event.set()
+            worker.join(2)
+
+    @unittest.skipUnless(os.name == "posix", "process-group checks require POSIX")
+    def test_selected_task_stop_does_not_cancel_next_task(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            handler = self.make_handler()
+            handler._active_task_lock = Lock()
+            handler._active_task_name = None
+            handler._pending_manual_tasks = []
+            handler._task_cancel_event = Event()
+            task = self.make_task(
+                executable=[sys.executable, "-u", "-c",
+                            "import time; print('ready', flush=True); time.sleep(60)"],
+                **{"idle-timeout": "0"},
+            )
+            worker = Thread(target=handler.run_task, args=(task,))
+            with patch("prestic.prestic.PROG_HOME", Path(temporary)):
+                worker.start()
+                try:
+                    deadline = time.monotonic() + 5
+                    while time.monotonic() < deadline and not handler._get_active_process():
+                        time.sleep(0.01)
+                    self.assertIsNotNone(handler._get_active_process())
+                    self.assertFalse(handler.cancel_task("other"))
+                    self.assertTrue(handler.cancel_task(task.name))
+                    worker.join(timeout=5)
+                    self.assertFalse(worker.is_alive())
+                    self.assertEqual(handler.state["backup"]["last_run_status"], "cancelled")
+                    self.assertFalse(handler.cancel_event.is_set())
+                    following = self.make_task(
+                        "following", executable=[sys.executable, "-c", "pass"]
+                    )
+                    handler.run_task(following)
+                    self.assertEqual(handler.state["following"]["last_run_status"], "success")
+                finally:
+                    if worker.is_alive():
+                        handler._cancel_active_process()
+                        worker.join(timeout=5)
 
 
 if __name__ == "__main__":

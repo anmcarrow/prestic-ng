@@ -174,7 +174,10 @@ case "${ID:-}" in
         grep -qi 'CentOS Stream' /etc/centos-release ||
             fail "only CentOS Stream is supported"
         ;;
-    *) fail "supported systems are Debian 12/13, Ubuntu 22.04/24.04, and CentOS Stream 9/10" ;;
+    amzn)
+        [[ "${VERSION_ID:-}" == 2023 ]] || fail "only Amazon Linux 2023 is supported"
+        ;;
+    *) fail "supported systems are Debian 12/13, Ubuntu 22.04/24.04, CentOS Stream 9/10, and Amazon Linux 2023" ;;
 esac
 
 if [[ "$ACTION" == status ]]; then

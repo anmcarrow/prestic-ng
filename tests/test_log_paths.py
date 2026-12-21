@@ -1,7 +1,9 @@
 import os
 import tempfile
+import time
 import unittest
 from pathlib import Path
+from threading import Event, Thread
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -25,6 +27,48 @@ class FakeTask:
 
 
 class LogPathTests(unittest.TestCase):
+    def test_running_task_log_is_flushed_before_the_task_finishes(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            home = Path(temporary) / "prestic"
+            release_output = Event()
+            task = FakeTask("streaming")
+
+            def read_output():
+                yield b"visible before task exit\n"
+                release_output.wait(timeout=5)
+
+            task.run = lambda *args, **kwargs: SimpleNamespace(
+                pid=1,
+                args=["fake-restic"],
+                stdout=read_output(),
+                wait=lambda: 0,
+            )
+            handler = ServiceHandler.__new__(ServiceHandler)
+            handler.gui = None
+            handler.save_state = Mock()
+            handler.set_status = Mock()
+            handler.prune_old_logs = Mock()
+            handler.send_external_notifications = Mock()
+            worker = Thread(target=handler.run_task, args=(task,), daemon=True)
+
+            with patch("prestic.prestic.PROG_HOME", home):
+                worker.start()
+                try:
+                    log_path = None
+                    deadline = time.monotonic() + 3
+                    while time.monotonic() < deadline:
+                        files = list((home / "logs").glob("*.txt")) if (home / "logs").exists() else []
+                        if files and "visible before task exit" in files[0].read_text(encoding="utf-8"):
+                            log_path = files[0]
+                            break
+                        time.sleep(0.01)
+                    self.assertIsNotNone(log_path)
+                finally:
+                    release_output.set()
+                    worker.join(timeout=5)
+
+            self.assertFalse(worker.is_alive())
+
     def test_profile_name_cannot_write_outside_log_directory(self):
         with tempfile.TemporaryDirectory() as temporary:
             home = Path(temporary) / "prestic"

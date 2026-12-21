@@ -123,6 +123,25 @@ class FreshnessTests(unittest.TestCase):
         self.assertEqual(status["activity"], "interrupted")
         self.assertEqual(status["attempt_status"], "interrupted")
 
+    def test_completed_run_overrides_stale_start_marker(self):
+        task = Profile("backup", {"command": ["backup"]})
+        state = ConfigParser()
+        state.read_string(
+            "[backup]\nstarted = 100\npid = 0\nlast_run = 110\n"
+            "last_run_status = running\nexit_code = 11\n"
+        )
+
+        completed = task_status(task, state, 120)
+
+        self.assertEqual(completed["activity"], "idle")
+        self.assertEqual(completed["attempt_status"], "failed")
+        self.assertEqual(completed["completed_status"], "failed")
+        self.assertIsNone(completed["active_duration"])
+
+        state["backup"]["started"] = "120"
+        in_progress = task_status(task, state, 130)
+        self.assertEqual(in_progress["activity"], "starting")
+
     def test_cli_status_does_not_clear_active_service_marker(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

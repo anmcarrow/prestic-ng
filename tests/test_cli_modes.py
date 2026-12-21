@@ -20,7 +20,9 @@ class CliModeTests(unittest.TestCase):
             )
             output = io.StringIO()
 
-            with patch.dict(os.environ, {"HOME": str(root)}), patch(
+            with patch.dict(
+                os.environ, {"HOME": str(root), "USERPROFILE": str(root)}
+            ), patch(
                 "prestic.prestic.PROG_HOME", data_dir
             ), patch("sys.stdout", output):
                 result = prestic.main(

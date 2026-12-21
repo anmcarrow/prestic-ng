@@ -1,3 +1,4 @@
+import os
 import subprocess
 import tempfile
 import unittest
@@ -8,6 +9,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts" / "deploy-systemd.sh"
 
 
+@unittest.skipUnless(os.name == "posix", "systemd deployment script requires a POSIX host")
 class SystemdDeployTests(unittest.TestCase):
     def run_script(self, *args):
         return subprocess.run(
