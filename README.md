@@ -1,15 +1,15 @@
 # PRestic
 
-[![Package build](https://github.com/anmcarrow/prestic-ng/actions/workflows/build.yml/badge.svg?branch=dev)](https://github.com/anmcarrow/prestic-ng/actions/workflows/build.yml?query=branch%3Adev)
-[![Tests](https://github.com/anmcarrow/prestic-ng/actions/workflows/ci.yml/badge.svg?branch=dev)](https://github.com/anmcarrow/prestic-ng/actions/workflows/ci.yml?query=branch%3Adev)
-[![Dependency security](https://github.com/anmcarrow/prestic-ng/actions/workflows/security.yml/badge.svg?branch=dev)](https://github.com/anmcarrow/prestic-ng/actions/workflows/security.yml?query=branch%3Adev)
+[![Package build](https://github.com/anmcarrow/prestic-ng/actions/workflows/build.yml/badge.svg?branch=main)](https://github.com/anmcarrow/prestic-ng/actions/workflows/build.yml?query=branch%3Amain)
+[![Tests](https://github.com/anmcarrow/prestic-ng/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/anmcarrow/prestic-ng/actions/workflows/ci.yml?query=branch%3Amain)
+[![Dependency security](https://github.com/anmcarrow/prestic-ng/actions/workflows/security.yml/badge.svg?branch=main)](https://github.com/anmcarrow/prestic-ng/actions/workflows/security.yml?query=branch%3Amain)
 
 PRestic is a profile manager and task scheduler for [Restic](https://restic.net/).
 It runs Restic as a separate process, supports INI configuration and profile
 inheritance, and provides a system tray and a local snapshot browser. Restic
 must be installed separately.
 
-The badges show the latest checks on the `dev` branch. The security badge
+The badges show the latest checks on the `main` branch. The security badge
 reports a Trivy vulnerability scan of the locked dependency graph; it is not
 a security audit of the application or a scan of installed user packages.
 
