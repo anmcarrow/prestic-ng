@@ -24,6 +24,14 @@ a security audit of the application or a scan of installed user packages.
   features. On Linux, tray support may require an AppIndicator package such as
   `gir1.2-appindicator3-0.1`.
 
+To download the source and install the package manually from the `dev` branch:
+
+```sh
+git clone --branch dev --single-branch https://github.com/anmcarrow/prestic-ng.git
+cd prestic-ng
+python -m pip install .
+```
+
 Install the development branch from GitHub:
 
 ```sh
