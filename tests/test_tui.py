@@ -128,14 +128,14 @@ class TuiTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             log_path = Path(temporary, "backup.txt")
             lines = [f"line {number}\n" for number in range(20)]
-            log_path.write_text("".join(lines), encoding="utf-8")
+            log_path.write_bytes("".join(lines).encode("utf-8"))
 
             self.assertEqual(
                 _read_task_log(temporary, "backup.txt", tail_lines=3),
                 "".join(lines[-3:]),
             )
-            with log_path.open("a", encoding="utf-8") as log_file:
-                log_file.write("line 20\n")
+            with log_path.open("ab") as log_file:
+                log_file.write(b"line 20\n")
             self.assertEqual(
                 _read_task_log(temporary, "backup.txt", tail_lines=3),
                 "line 18\nline 19\nline 20\n",
@@ -144,6 +144,11 @@ class TuiTests(unittest.TestCase):
                 _read_task_log(temporary, "backup.txt", tail_lines=None),
                 "".join(lines) + "line 20\n",
             )
+            log_path.write_bytes(b"first\r\nsecond\r\n")
+            self.assertEqual(
+                _read_task_log(temporary, "backup.txt", tail_lines=1), "second\r\n"
+            )
+            self.assertEqual(_clean_log_text("first\r\nsecond\r\n"), "first\nsecond\n")
             self.assertEqual(_find_log_match("First match, second match", "MATCH"), 6)
             self.assertEqual(
                 _find_log_match(
