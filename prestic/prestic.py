@@ -1028,15 +1028,29 @@ class ServiceHandler(BaseHandler):
         time.sleep(seconds)
         return False
 
+    def _has_failed_tasks(self):
+        failure_statuses = {"cancelled", "failed", "interrupted", "partial", "timed_out"}
+        for task in self.tasks:
+            status = task_status(task, self.state)
+            if (
+                status["completed_status"] in failure_statuses
+                or status["attempt_status"] in failure_statuses
+            ):
+                return True
+        return False
+
     def set_status(self, message, busy=False):
         WebRequestHandler.service_status = message
-        if self.gui and message != self.status:
-            self.gui.title = "Prestic backup manager\n" + (message or "idle")
-            icon = self.icons["busy" if busy else "norm"]
+        if self.gui:
+            if message != self.status:
+                self.gui.title = "Prestic backup manager\n" + (message or "idle")
+            icon_name = "busy" if busy else "fail" if self._has_failed_tasks() else "norm"
+            icon = self.icons[icon_name]
             if self.gui.icon is not icon:
                 self.gui.icon = icon
-            # This can cause issues if the menu is currently open but there is no way to know if it is...
-            self.gui.update_menu()
+            if message != self.status:
+                # This can cause issues if the menu is currently open but there is no way to know if it is...
+                self.gui.update_menu()
         if message != self.status:
             logging.info(f"status: {message}")
             self.status = message
@@ -1671,7 +1685,7 @@ class ServiceHandler(BaseHandler):
                 self.icons = {
                     "norm": icon,
                     "busy": Image.alpha_composite(Image.new("RGBA", icon.size, (0, 0, 0, 255)), icon),
-                    "fail": Image.alpha_composite(Image.new("RGBA", icon.size, (255, 0, 0, 255)), icon),
+                    "fail": Image.open(PROG_ICON_PATH.parent / "icon-err.png").convert("RGBA"),
                 }
 
                 def make_cb(fn, arg):  # Binds fn to arg
@@ -1732,6 +1746,7 @@ class ServiceHandler(BaseHandler):
                         pystray.MenuItem("Quit", lambda: self.stop()),
                     ),
                 )
+                self.set_status(self.status)
                 self.gui.run()
             except Exception as e:
                 logging.warning("pystray (gui) couldn't be initialized...")
