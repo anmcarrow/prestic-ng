@@ -356,6 +356,9 @@ release preparation and limitations, see the
 - Adds stale-lock unlock controls to the tray menu.
 - Adds deployment scripts and service support for systemd and FreeBSD, with
   CI coverage for FreeBSD and Amazon Linux on x86-64 and ARM64.
+- Temporarily excludes Pillow 13.0.0's CVE-2026-137940 from the dependency
+  scan until 2027-01-22; no fixed Pillow release is available, and PRestic
+  does not use the affected ImageMath operations.
 
 ### 0.1.2
 

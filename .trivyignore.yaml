@@ -1,0 +1,9 @@
+vulnerabilities:
+  - id: CVE-2026-137940
+    purls:
+      - pkg:pypi/pillow@13.0.0
+    expired_at: 2027-01-22
+    statement: >-
+      No fixed Pillow release is available. PRestic uses Pillow for bundled
+      PNG tray icons and does not use ImageMath. Reassess and remove this
+      exception when a fixed release is available.

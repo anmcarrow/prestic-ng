@@ -36,3 +36,4 @@ jobs:
           scanners: vuln
           exit-code: "1"
           cache: false
+          trivyignores: .trivyignore.yaml
