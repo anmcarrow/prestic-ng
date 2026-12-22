@@ -101,12 +101,17 @@ class TuiTests(unittest.TestCase):
                 def run(self, pre_run=None):
                     async def exercise():
                         pipe.send_text("m")
-                        await asyncio.sleep(0.1)
-                        screen = self.renderer._last_screen
-                        screen_text.extend(
-                            "".join(screen.data_buffer[y][x].char for x in range(100))
-                            for y in range(20)
-                        )
+                        for _ in range(200):
+                            await asyncio.sleep(0.05)
+                            screen = self.renderer._last_screen
+                            if screen is None:
+                                continue
+                            screen_text[:] = [
+                                "".join(screen.data_buffer[y][x].char for x in range(100))
+                                for y in range(20)
+                            ]
+                            if "Restic log" in "\n".join(screen_text):
+                                break
                         self.exit()
 
                     def start():
