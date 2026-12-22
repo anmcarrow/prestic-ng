@@ -28,7 +28,7 @@ class PrivateFilesTests(unittest.TestCase):
             self.assertEqual(stat.S_IMODE(state.stat().st_mode), 0o600)
             self.assertIn("updated", state.read_text(encoding="utf-8"))
 
-    def test_existing_log_file_and_directory_become_private(self):
+    def test_new_log_file_and_existing_directory_become_private(self):
         with tempfile.TemporaryDirectory() as temporary:
             home = Path(temporary) / "prestic"
             log_dir = home / "logs"
@@ -57,6 +57,11 @@ class PrivateFilesTests(unittest.TestCase):
                 handler.run_task(task)
 
             self.assertEqual(stat.S_IMODE(log_dir.stat().st_mode), 0o700)
+            self.assertEqual(log.read_text(encoding="utf-8"), "old")
+            new_log = next(path for path in log_dir.iterdir() if path != log)
+            self.assertEqual(stat.S_IMODE(new_log.stat().st_mode), 0o600)
+            with _open_private_text(log, encoding="utf-8"):
+                pass
             self.assertEqual(stat.S_IMODE(log.stat().st_mode), 0o600)
 
     def test_existing_symlinks_are_preserved(self):

@@ -1,4 +1,5 @@
 import os
+import json
 import tempfile
 import unittest
 from configparser import ConfigParser
@@ -15,6 +16,75 @@ from prestic.prestic import (
 
 
 class RunStateTests(unittest.TestCase):
+    def test_history_preserves_encoded_log_name_for_profile_with_slash(self):
+        with tempfile.TemporaryDirectory() as temporary, patch(
+            "prestic.prestic.PROG_HOME", Path(temporary)
+        ):
+            config = Path(temporary, "config.ini")
+            config.write_text(
+                "[team/backup]\nrepository=/repo\ncommand=backup\nnotifications=false\n",
+                encoding="utf-8",
+            )
+            handler = ServiceHandler(config)
+            task = handler.tasks[0]
+            task.run = Mock(return_value=SimpleNamespace(pid=1, stdout=iter(()), wait=lambda: 0))
+            handler.gui = None
+            handler.set_status = Mock()
+            handler.run_task(task)
+            state = ConfigParser(interpolation=None)
+            state.read(Path(temporary, "status.ini"))
+            history = json.loads(state["team/backup"]["run_history"])
+            self.assertIn("team%2Fbackup", history[-1]["log_file"])
+            self.assertTrue(Path(temporary, "logs", history[-1]["log_file"]).is_file())
+
+    def test_completed_run_history_is_bounded_and_recovers_invalid_history(self):
+        task = Profile("backup", {"command": ["backup"], "notifications": False})
+        task.run = Mock(return_value=SimpleNamespace(pid=1, stdout=iter(()), wait=lambda: 0))
+        handler = ServiceHandler.__new__(ServiceHandler)
+        handler.state = ConfigParser()
+        handler.state.read_dict({"backup": {"run_history": json.dumps([
+            {"finished": number, "status": "success", "duration": 1, "exit_code": 0}
+            for number in range(50)
+        ])}})
+        handler.gui = None
+        handler.set_status = Mock()
+        handler.prune_old_logs = Mock()
+        with tempfile.TemporaryDirectory() as temporary, patch(
+            "prestic.prestic.PROG_HOME", Path(temporary)
+        ):
+            handler.run_task(task)
+            history = json.loads(handler.state["backup"]["run_history"])
+            self.assertEqual(len(history), 50)
+            self.assertEqual(history[0]["finished"], 1)
+            first_log = history[-1]["log_file"]
+            handler.state["backup"]["run_history"] = "invalid"
+            handler.run_task(task)
+            history = json.loads(handler.state["backup"]["run_history"])
+            self.assertEqual(len(history), 2)
+            self.assertEqual(history[0]["log_file"], first_log)
+            self.assertNotEqual(history[-1]["log_file"], first_log)
+            self.assertTrue(Path(temporary, "logs", first_log).is_file())
+
+    def test_first_recorded_run_preserves_previous_legacy_result(self):
+        task = Profile("backup", {"command": ["backup"], "notifications": False})
+        task.run = Mock(return_value=SimpleNamespace(pid=1, stdout=iter(()), wait=lambda: 0))
+        handler = ServiceHandler.__new__(ServiceHandler)
+        handler.state = ConfigParser(interpolation=None)
+        handler.state.read_dict({"backup": {
+            "last_run": "100", "last_completed_status": "failed",
+            "last_completed_duration": "12", "log_file": "older.txt",
+        }})
+        handler.gui = None
+        handler.set_status = Mock()
+        handler.prune_old_logs = Mock()
+        with tempfile.TemporaryDirectory() as temporary, patch(
+            "prestic.prestic.PROG_HOME", Path(temporary)
+        ):
+            handler.run_task(task)
+        history = json.loads(handler.state["backup"]["run_history"])
+        self.assertEqual([entry["status"] for entry in history], ["failed", "success"])
+        self.assertEqual(history[0]["log_file"], "older.txt")
+
     def test_legacy_state_loads_without_inventing_backup_success(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -76,6 +146,9 @@ class RunStateTests(unittest.TestCase):
             persisted = ConfigParser()
             persisted.read(status_file)
             self.assertEqual(persisted["documents"]["last_run_status"], "interrupted")
+            history = json.loads(persisted["documents"]["run_history"])
+            self.assertEqual(history[-1]["status"], "interrupted")
+            self.assertEqual(history[-1]["duration"], 50)
 
     def test_state_write_is_atomic_and_keeps_old_file_on_replace_failure(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -192,3 +265,7 @@ class RunStateTests(unittest.TestCase):
                     handler.state.has_option(name, "last_completed_status"),
                     True,
                 )
+                history = json.loads(handler.state[name]["run_history"])
+                self.assertEqual(len(history), 1)
+                self.assertEqual(history[0]["status"], expected_status)
+                self.assertEqual(history[0]["exit_code"], return_code)

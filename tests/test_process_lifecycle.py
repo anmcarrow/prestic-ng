@@ -14,6 +14,7 @@ from unittest.mock import Mock, call, patch
 from prestic.prestic import (
     Profile,
     ServiceHandler,
+    _maintenance_fingerprint,
     _terminate_process_tree,
     read_task_control_result,
     request_task_control,
@@ -45,6 +46,57 @@ class ProcessLifecycleTests(unittest.TestCase):
             **options,
         }
         return Profile(name, properties)
+
+    def test_retention_policy_is_inherited_and_rejects_unsafe_arguments(self):
+        parent = Profile("parent", {"retention-policy": "--keep-daily=7 --keep-weekly 4"})
+        child = Profile("child")
+        child.inherit(parent)
+        self.assertEqual(child["retention-policy"], ["--keep-daily", "7", "--keep-weekly", "4"])
+        for policy in ("--keep-last 0", "--keep-daily -1", "--keep-last",
+                       "--prune", "--keep-last 1 --repo /other", "--keep-tag confidential"):
+            with self.subTest(policy=policy), self.assertRaises(ValueError):
+                Profile("invalid", {"retention-policy": policy})
+        with self.assertRaises(ValueError):
+            child["retention-policy"] = "--keep-last 0"
+        self.assertEqual(child["retention-policy"], ["--keep-daily", "7", "--keep-weekly", "4"])
+
+    def test_maintenance_runs_on_selected_profile_without_changing_backup_state(self):
+        handler = self.make_handler()
+        handler._task_cancel_event = Event()
+        task = self.make_task(**{"repository": "/repo", "retention-policy": "--keep-last 1"})
+        sentinel = object()
+        task.next_run = sentinel
+        handler.state.read_dict({"backup": {
+            "last_run_status": "success", "last_successful_backup": "123", "run_history": "[]",
+        }})
+        process = SimpleNamespace(poll=lambda: 0, wait=lambda: 0)
+        task.run = Mock(return_value=process)
+        with tempfile.TemporaryDirectory() as temporary, patch(
+            "prestic.prestic.PROG_HOME", Path(temporary)
+        ):
+            handler.run_task(task, action="maintenance-check")
+            handler.run_task(task, action="maintenance-prune")
+            state = handler.state["backup"]
+            self.assertEqual(state["maintenance_check_status"], "success")
+            self.assertEqual(state["maintenance_prune_status"], "success")
+            self.assertTrue(Path(temporary, "logs", state["maintenance_check_log_file"]).is_file())
+            self.assertTrue(Path(temporary, "logs", state["maintenance_prune_log_file"]).is_file())
+            self.assertEqual(state["last_run_status"], "success")
+            self.assertEqual(state["last_successful_backup"], "123")
+            self.assertEqual(state["run_history"], "[]")
+        self.assertIs(task.next_run, sentinel)
+        self.assertEqual(task.run.call_args_list[0].args[0], ["check"])
+        self.assertEqual(task.run.call_args_list[1].args[0], ["forget", "--keep-last", "1", "--prune"])
+        self.assertTrue(all(not call.kwargs["update_schedule"] for call in task.run.call_args_list))
+
+    def test_maintenance_prune_without_policy_never_runs_restic(self):
+        handler = self.make_handler()
+        handler._task_cancel_event = Event()
+        task = self.make_task(**{"repository": "/repo"})
+        task.run = Mock()
+        with self.assertRaises(ValueError):
+            handler.run_task(task, action="maintenance-prune")
+        task.run.assert_not_called()
 
     def test_retries_only_transient_backup_failures_with_capped_backoff(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -338,10 +390,52 @@ class ProcessLifecycleTests(unittest.TestCase):
             self.assertTrue(response["success"])
             self.assertEqual(response["message"], "Run queued for backup")
             self.assertTrue(handler._scheduler_event.is_set())
-            self.assertIs(handler._next_manual_task(), task)
+            self.assertEqual(handler._next_manual_task(), (task, "run"))
             self.assertFalse(request_path.exists())
             self.assertEqual(read_task_control_result(status_path, request_id), response)
             self.assertIsNone(read_task_control_result(status_path, request_id))
+
+    def test_maintenance_control_verifies_target_and_policy_in_service(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            status_path = Path(temporary, "status.ini")
+            status_path.write_text(
+                f"[__prestic__]\npid={os.getpid()}\ncontrol_token=service-token\n",
+                encoding="utf-8",
+            )
+            backup = Profile("backup", {"repository": "/repo", "command": ["backup"]})
+            handler = ServiceHandler.__new__(ServiceHandler)
+            handler.tasks = [backup]
+            handler._control_token = "service-token"
+            handler._scheduler_event = Event()
+            handler._active_task_lock = Lock()
+            handler._active_task_name = None
+            handler._pending_manual_tasks = []
+
+            def submit(action, fingerprint=None):
+                request_id = request_task_control(
+                    status_path, "backup", action,
+                    maintenance_fingerprint=fingerprint or _maintenance_fingerprint(backup, action),
+                )
+                request_path = Path(temporary, "control", f"request-{request_id}.json")
+                with patch("prestic.prestic.PROG_HOME", Path(temporary)):
+                    handler._process_task_control_request(request_path)
+                return read_task_control_result(status_path, request_id)
+
+            self.assertFalse(submit("maintenance-prune")["success"])
+            self.assertFalse(submit("maintenance-check", "0" * 64)["success"])
+            fingerprint = _maintenance_fingerprint(backup, "maintenance-check")
+            backup["repository"] = "/other"
+            self.assertFalse(submit("maintenance-check", fingerprint)["success"])
+            backup["repository"] = "/repo"
+            self.assertTrue(submit("maintenance-check")["success"])
+            self.assertEqual(handler._next_manual_task(), (backup, "maintenance-check"))
+            handler._pending_manual_tasks.clear()
+            handler._pending_manual_guards.clear()
+            backup["retention-policy"] = "--keep-daily 7"
+            self.assertTrue(submit("maintenance-prune")["success"])
+            self.assertEqual(handler._next_manual_task(), (backup, "maintenance-prune"))
+            backup["retention-policy"] = "--keep-last 1"
+            self.assertIsNone(handler._next_manual_task())
 
     def test_manual_run_waits_for_current_task_and_deduplicates(self):
         handler = self.make_handler()
@@ -386,6 +480,227 @@ class ProcessLifecycleTests(unittest.TestCase):
             release.set()
             handler._scheduler_event.set()
             scheduler.join(5)
+
+    def test_unlock_request_uses_the_same_serial_queue_as_backups(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            status_path = Path(temporary, "status.ini")
+            status_path.write_text(
+                f"[__prestic__]\npid={os.getpid()}\ncontrol_token=token\n",
+                encoding="utf-8",
+            )
+            task = self.make_task()
+            handler = self.make_handler()
+            handler.tasks = [task]
+            handler._control_token = "token"
+            handler._scheduler_event = Event()
+            handler._active_task_lock = Lock()
+            handler._active_task_name = "another"
+            handler._pending_manual_tasks = []
+            request_id = request_task_control(status_path, task.name, "unlock")
+            with patch("prestic.prestic.PROG_HOME", Path(temporary)):
+                handler._process_task_control_request(
+                    Path(temporary, "control", f"request-{request_id}.json")
+                )
+            self.assertEqual(handler._next_manual_task(), (task, "unlock"))
+            self.assertFalse(handler._queue_manual_task(task)[0])
+            self.assertEqual(
+                read_task_control_result(status_path, request_id)["message"],
+                "Unlock queued for backup",
+            )
+
+    def test_unlock_waits_for_another_active_task(self):
+        handler = self.make_handler()
+        handler._active_task_lock = Lock()
+        handler._active_task_name = None
+        handler._pending_manual_tasks = []
+        handler._task_cancel_event = Event()
+        handler._scheduler_event = Event()
+        handler.running = True
+        handler.check_stale_tasks = Mock()
+        first, second = self.make_task("first"), self.make_task("second")
+        handler.tasks = [first, second]
+        started, release = Event(), Event()
+        executed = []
+
+        def run(task):
+            executed.append(("run", task.name))
+            started.set()
+            release.wait(5)
+
+        def unlock(task):
+            executed.append(("unlock", task.name))
+            handler.running = False
+
+        handler._run_task = run
+        handler._run_unlock = unlock
+        self.assertTrue(handler._queue_manual_task(first)[0])
+        scheduler = Thread(target=handler.proc_scheduler)
+        scheduler.start()
+        try:
+            self.assertTrue(started.wait(5))
+            self.assertTrue(handler._queue_manual_task(second, "unlock")[0])
+            self.assertEqual(executed, [("run", "first")])
+            release.set()
+            scheduler.join(5)
+            self.assertFalse(scheduler.is_alive())
+            self.assertEqual(executed, [("run", "first"), ("unlock", "second")])
+        finally:
+            handler.running = False
+            release.set()
+            handler._scheduler_event.set()
+            scheduler.join(5)
+
+    def test_unlock_preserves_backup_history_and_schedule(self):
+        for returncode in (0, 3):
+            with self.subTest(returncode=returncode), tempfile.TemporaryDirectory() as temporary:
+                handler = self.make_handler()
+                handler._task_cancel_event = Event()
+                handler._active_task_lock = Lock()
+                handler._active_task_name = None
+                task = self.make_task(
+                    executable=[sys.executable, "-c", f"import sys; print('unlock output'); sys.exit({returncode})"]
+                )
+                task.next_run = sentinel = object()
+                task.run = Mock(wraps=task.run)
+                handler.state.read_dict({
+                    "backup": {"last_run_status": "success", "last_successful_backup": "123"}
+                })
+                with patch("prestic.prestic.PROG_HOME", Path(temporary)):
+                    handler.run_task(task, action="unlock")
+                state = handler.state["backup"]
+                self.assertEqual(state["last_run_status"], "success")
+                self.assertEqual(state["last_successful_backup"], "123")
+                self.assertEqual(state["unlock_status"], "success" if returncode == 0 else "failed")
+                self.assertEqual(state["unlock_exit_code"], str(returncode))
+                self.assertIn("unlock output", Path(temporary, "logs", state["unlock_log_file"]).read_text())
+                self.assertIs(task.next_run, sentinel)
+                self.assertEqual(task.run.call_args.args[0], ["unlock"])
+                self.assertFalse(task.run.call_args.kwargs["update_schedule"])
+
+    def test_unlock_start_failure_is_reported_without_changing_backup_status(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            handler = self.make_handler()
+            handler._task_cancel_event = Event()
+            task = self.make_task()
+            task.run = Mock(side_effect=FileNotFoundError())
+            handler.state.read_dict({"backup": {"last_run_status": "success"}})
+            with patch("prestic.prestic.PROG_HOME", Path(temporary)):
+                handler.run_task(task, action="unlock")
+            state = handler.state["backup"]
+            self.assertEqual(state["last_run_status"], "success")
+            self.assertEqual(state["unlock_status"], "failed")
+            self.assertIn(
+                "Unable to start",
+                Path(temporary, "logs", state["unlock_log_file"]).read_text(),
+            )
+
+    @unittest.skipUnless(os.name == "posix", "process-group checks require POSIX")
+    def test_stop_cancels_active_unlock(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            handler = self.make_handler()
+            handler._task_cancel_event = Event()
+            handler._active_task_lock = Lock()
+            handler._active_task_name = None
+            task = self.make_task(executable=[sys.executable, "-u", "-c", "import time; time.sleep(60)"])
+            worker = Thread(target=handler.run_task, args=(task,), kwargs={"action": "unlock"})
+            with patch("prestic.prestic.PROG_HOME", Path(temporary)):
+                worker.start()
+                try:
+                    deadline = time.monotonic() + 5
+                    while time.monotonic() < deadline and not handler._get_active_process():
+                        time.sleep(0.01)
+                    self.assertIsNotNone(handler._get_active_process())
+                    self.assertTrue(handler.cancel_task(task.name))
+                    worker.join(5)
+                    self.assertFalse(worker.is_alive())
+                    self.assertEqual(handler.state["backup"]["unlock_status"], "cancelled")
+                finally:
+                    if worker.is_alive():
+                        handler._cancel_active_process()
+                        worker.join(5)
+
+    def test_gui_unlock_and_stop_use_service_controls(self):
+        handler = self.make_handler()
+        handler._active_task_lock = Lock()
+        handler._active_task_name = None
+        handler._pending_manual_tasks = []
+        handler._task_cancel_event = Event()
+        handler._scheduler_event = Event()
+        handler.notify = Mock()
+        task = self.make_task()
+        self.assertTrue(handler._gui_task_action(task, "unlock")[0])
+        self.assertEqual(handler._pending_manual_tasks, [("backup", "unlock")])
+        self.assertFalse(handler._gui_task_action(task, "run")[0])
+        handler._active_task_name = task.name
+        self.assertTrue(handler._gui_task_action(task, "stop")[0])
+        self.assertTrue(handler._task_cancel_event.is_set())
+
+    def test_tray_menu_routes_unlock_to_selected_task(self):
+        class FakeMenu:
+            SEPARATOR = object()
+
+            def __init__(self, *items):
+                self.items = items
+
+        class FakeItem:
+            def __init__(self, text, action):
+                self.text, self.action = text, action
+
+        class FakeIcon:
+            def __init__(self, name, icon, menu):
+                self.icon, self.menu = icon, menu
+
+            def update_menu(self):
+                pass
+
+            def run(self):
+                tasks_menu = self.menu.items[0].action
+                task_item = next(iter(tasks_menu.items[0]()))
+                actions = {
+                    item.text: item for item in task_item.action.items
+                    if isinstance(item, FakeItem)
+                }
+                actions["Unlock stale locks"].action()
+                actions["Stop"].action()
+                handler.running = False
+
+        fake_pystray = SimpleNamespace(Menu=FakeMenu, MenuItem=FakeItem, Icon=FakeIcon)
+        with tempfile.TemporaryDirectory() as temporary, patch(
+            "prestic.prestic.PROG_HOME", Path(temporary)
+        ):
+            config = Path(temporary, "config.ini")
+            config.write_text(
+                "[backup]\nrepository=/tmp/repo\ncommand=backup\nnotifications=false\n",
+                encoding="utf-8",
+            )
+            handler = ServiceHandler(config)
+            with patch.dict(sys.modules, {"pystray": fake_pystray}), patch(
+                "prestic.prestic.Thread"
+            ), patch.object(
+                handler, "_gui_task_action", wraps=handler._gui_task_action
+            ) as action:
+                handler.run(None)
+            self.assertEqual(
+                [args[1] for args, _ in action.call_args_list], ["unlock", "stop"]
+            )
+            self.assertEqual(handler._pending_manual_tasks, [("backup", "unlock")])
+
+    def test_interrupted_unlock_is_recovered_without_changing_backup_status(self):
+        with tempfile.TemporaryDirectory() as temporary, patch(
+            "prestic.prestic.PROG_HOME", Path(temporary)
+        ):
+            config = Path(temporary, "config.ini")
+            config.write_text("[backup]\nrepository=/tmp/repo\ncommand=backup\n")
+            Path(temporary, "status.ini").write_text(
+                "[backup]\nunlock_status=running\nlast_run_status=success\n"
+            )
+            handler = ServiceHandler(config)
+            self.assertEqual(handler.state["backup"]["unlock_status"], "interrupted")
+            self.assertEqual(handler.state["backup"]["last_run_status"], "success")
+            handler.save_state("backup", {"unlock_status": "running"})
+            handler.running = True
+            handler.load_config()
+            self.assertEqual(handler.state["backup"]["unlock_status"], "running")
 
     def test_task_control_stop_only_cancels_the_named_active_task(self):
         handler = self.make_handler()

@@ -107,8 +107,9 @@ class LogPathTests(unittest.TestCase):
             log_dir = home / "logs"
             log_dir.mkdir(parents=True)
             own = log_dir / "2026.01.01_00.00-name with spaces.txt"
+            unique = log_dir / ("2026.01.01_00.00-@" + "a" * 32 + "@name%20with%20spaces.txt")
             other = log_dir / "2026.01.01_00.00-other-name with spaces.txt"
-            for path in (own, other):
+            for path in (own, unique, other):
                 path.write_text("test", encoding="utf-8")
                 os.utime(path, (0, 0))
             handler = ServiceHandler.__new__(ServiceHandler)
@@ -117,4 +118,5 @@ class LogPathTests(unittest.TestCase):
                 handler.prune_old_logs(FakeTask("name with spaces"))
 
             self.assertFalse(own.exists())
+            self.assertFalse(unique.exists())
             self.assertTrue(other.exists())

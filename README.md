@@ -6,16 +6,23 @@
 [![Tests](https://github.com/anmcarrow/prestic-ng/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/anmcarrow/prestic-ng/actions/workflows/ci.yml?query=branch%3Amain)
 [![Dependency security](https://github.com/anmcarrow/prestic-ng/actions/workflows/security.yml/badge.svg?branch=main)](https://github.com/anmcarrow/prestic-ng/actions/workflows/security.yml?query=branch%3Amain)
 
-PRestic is a CLI/GUI profile manager and task scheduler for [Restic](https://restic.net/).
-It runs Restic as a separate process, supports INI configuration and profile
+PRestic is a CLI/TUI/GUI profile manager and task scheduler for [Restic](https://restic.net/).
+It runs Restic as a separate processes, supports INI configuration and profile
 inheritance, and provides a system tray and a local snapshot browser. Restic
 must be installed separately.
 
-The badges show the latest checks on the `main` branch. The security badge
-reports a Trivy vulnerability scan of the locked dependency graph; it is not
-a security audit of the application or a scan of installed user packages.
+It's remove the most notorious restic "problem" – the lack of backup orchestration in a simple efficient way. 
+And it's built as a minimalistic single node drop-in backuper only. So if you need a more "production" and elaborated solution, 
+it's probably better to use something like [backrest](https://github.com/garethgeorge/backrest)
 
-![PRestic system tray](https://raw.githubusercontent.com/anmcarrow/prestic-ng/dev/assets/screenshot.png)
+## Who Prestic Is For
+- For VDS/VPS administrators who tried to replace a bunch of restic-related cronjobs with one simple tool.
+- For the same advanced users who prefer to use the same range tools on all of their systems, both server and desktop.  
+- For terminal enjoyers, who prefer to use text interfaces on every of their OS.
+
+![](./docs/images/screenshot_gui.png)
+
+![](./docs/images/screenshot_tui.png)
 
 ## Requirements and installation
 
@@ -66,7 +73,7 @@ initialize repositories or install system packages.
 On Amazon Linux 2023, using systemd:
 
 ```sh
-sudo bash scripts/deploy-systemd.sh install --version 0.1.2 --config /path/to/config.ini
+sudo bash scripts/deploy-systemd.sh install --version 0.2.0 --config /path/to/config.ini
 sudo systemctl status prestic
 sudo journalctl -u prestic
 ```
@@ -74,7 +81,7 @@ sudo journalctl -u prestic
 On FreeBSD, using rc.d and `daemon(8)`:
 
 ```sh
-sudo sh scripts/deploy-freebsd.sh install --version 0.1.2 --config /path/to/config.ini
+sudo sh scripts/deploy-freebsd.sh install --version 0.2.0 --config /path/to/config.ini
 sudo service prestic status
 sudo service prestic restart
 ```
@@ -133,7 +140,8 @@ Other supported settings include `password`, `password-command`,
 `password-keyring`, `executable`, `notifications`, `verbose`, `option`,
 `cache-dir`, `limit-upload`, `limit-download`, `webui-timeout`,
 `required-paths`, `required-mountpoints`, `required-markers`, and
-`stale-after`, `retry-attempts`, `retry-delay`, and `idle-timeout`. Set
+`stale-after`, `retry-attempts`, `retry-delay`, `idle-timeout`, and
+`retention-policy`. Set
 `stale-after` to a duration such as `7d` or `12h` to mark a backup stale; it is
 disabled when omitted or set to `0`. `missed-run-window` controls how long an
 overdue scheduled run remains eligible; it defaults to `24h`, and `0` allows a
@@ -223,6 +231,44 @@ parser. The service attempts to initialize a tray icon when its dependencies
 and a desktop environment are available. If tray initialization fails, the
 scheduler and web server can still run.
 
+In the TUI, `r`, `s`, and `u` run, stop, and unlock the selected task.
+The tray's task menu provides the same actions. Unlock runs `restic unlock`
+for the selected profile, removing only stale repository locks; it does not
+use `--remove-all`. It waits behind active service tasks and is rejected if
+the selected task is already running or queued. Unlock results and their
+separate private log are shown in the task details or tray menu; backup
+history and scheduling are unchanged. These controls require a running
+service and do not force removal of locks belonging to other active clients.
+
+The TUI header summarizes running, failed, warning, stale and never-backed-up
+tasks. Task details show an estimated next scheduled run and the configured
+source checks. Source checks run as the TUI user, not necessarily the service
+account; repository access and credentials are not checked. A successful
+source check is not a guarantee that a backup will succeed.
+
+Press `h` for the selected task's run history and Enter to open a recorded
+run's log. Press `m` for maintenance of the selected profile's repository:
+`check` or `forget --prune`. Select an action and press Enter to queue it
+through the service; `l` opens its latest log and `s` requests cancellation.
+The lower panel follows the latest output for the selected maintenance action.
+
+Pruning requires an explicit `retention-policy` in the selected profile, for
+example `retention-policy = --keep-daily 7 --keep-weekly 4 --keep-monthly 12`.
+Supported options are `--keep-last`, `--keep-hourly`, `--keep-daily`,
+`--keep-weekly`, `--keep-monthly`, and `--keep-yearly`, each with a positive
+integer. The policy is inherited like other profile settings. Without it,
+pruning is disabled. `forget --prune` removes snapshots according to Restic's
+grouping and the displayed policy, and requires confirmation. The service
+validates the target and policy before queuing and before execution; if they
+change while queued, the service drops the request and logs a warning.
+Maintenance has separate status and logs and does not change backup history
+or scheduling.
+Restart the service after upgrading to enable the maintenance controls.
+Run history is retained
+in the private status file for the most recent 50 runs per task; older state
+files can show their last recorded run, but cannot reconstruct earlier history.
+Logs may be removed independently by the configured log retention policy.
+
 For a supported system keyring, store a password with
 `prestic --keyring set NAME`, then set `password-keyring = NAME` in the
 profile. Alternatively use Restic's password file or password command
@@ -300,6 +346,16 @@ release preparation and limitations, see the
 [MIT](https://github.com/anmcarrow/prestic-ng/blob/dev/LICENSE).
 
 ## Changelog
+
+### 0.2.0
+
+- Adds a TUI with task status and readiness, estimated next runs, live logs,
+  run history, and run, stop and unlock controls.
+- Adds repository maintenance from the TUI with `check` and confirmed
+  `forget --prune`, an explicit `retention-policy`, and separate live logs.
+- Adds stale-lock unlock controls to the tray menu.
+- Adds deployment scripts and service support for systemd and FreeBSD, with
+  CI coverage for FreeBSD and Amazon Linux on x86-64 and ARM64.
 
 ### 0.1.2
 

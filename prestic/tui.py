@@ -1,10 +1,13 @@
 import asyncio
+import math
 import os
 import time
 import unicodedata
 from configparser import ConfigParser, Error as ConfigParserError
 from datetime import datetime
 from pathlib import Path
+from queue import Empty, SimpleQueue
+from threading import Thread
 
 from prompt_toolkit.application import Application
 from prompt_toolkit.buffer import Buffer
@@ -18,14 +21,21 @@ from prompt_toolkit.filters import Condition
 from prompt_toolkit.widgets import Frame
 
 from .prestic import (
+    SourcePreconditionError,
+    _is_backup_task,
+    _is_scheduled_run_within_window,
+    _maintenance_fingerprint,
     _process_is_running,
+    _read_run_history,
+    _state_number,
     read_task_control_result,
     request_task_control,
     task_status,
 )
 
 
-_FAILURE_STATUSES = {"cancelled", "failed", "interrupted", "partial", "timed_out"}
+_FAILURE_STATUSES = {"cancelled", "failed", "interrupted"}
+_WARNING_STATUSES = {"partial", "timed_out"}
 _ACTIVE_STATUSES = {"retrying", "running", "starting"}
 _THEMES = {"auto", "dark", "light", "high-contrast", "mono"}
 _LOG_TAIL_LINES = 12
@@ -33,22 +43,24 @@ _LOG_TAIL_BYTES = 64 * 1024
 
 _PALETTES = {
     "dark": {
-        "root": "fg:#e6edf3 bg:#0d1117",
-        "panel": "fg:#e6edf3 bg:#161b22",
-        "border": "fg:#6e7681",
-        "title": "fg:#ffffff bg:#21262d bold",
-        "selected": "fg:#161b22 bg:#e6edf3 bold",
-        "muted": "fg:#8b949e",
-        "success": "fg:#3fb950 bold",
-        "warning": "fg:#d29922 bold",
-        "error": "fg:#ff7b72 bold",
-        "info": "fg:#79c0ff",
+        "root": "fg:#839496 bg:default",
+        "panel": "fg:#839496 bg:default",
+        "border": "fg:#8ab4c8",
+        "title": "fg:#93a1a1 bg:default bold",
+        "selected": "fg:#93a1a1 bg:default bold",
+        "muted": "fg:#657b83",
+        "success": "fg:#2aa198 bold",
+        "warning": "fg:#e99036 bold",
+        "error": "fg:#ff4d4d bold",
+        "info": "fg:#2aa198",
+        "running": "fg:#42d4c3 bold",
+        "neutral": "fg:#268bd2",
     },
     "light": {
         "root": "fg:#1f2328 bg:#ffffff",
-        "panel": "fg:#1f2328 bg:#f6f8fa",
+        "panel": "fg:#1f2328 bg:default",
         "border": "fg:#57606a",
-        "title": "fg:#ffffff bg:#0969da bold",
+        "title": "fg:#1f2328 bg:default bold",
         "selected": "fg:#f6f8fa bg:#1f2328 bold",
         "muted": "fg:#57606a",
         "success": "fg:#116329 bold",
@@ -58,9 +70,9 @@ _PALETTES = {
     },
     "high-contrast": {
         "root": "fg:#ffffff bg:#000000",
-        "panel": "fg:#ffffff bg:#000000",
+        "panel": "fg:#ffffff bg:default",
         "border": "fg:#ffffff bold",
-        "title": "fg:#000000 bg:#ffffff bold",
+        "title": "fg:#ffffff bg:default bold",
         "selected": "fg:#000000 bg:#ffffff bold",
         "muted": "fg:#ffffff",
         "success": "fg:#00ff00 bold",
@@ -112,6 +124,9 @@ def _style_for(theme):
             "status.warning": palette["warning"],
             "status.error": palette["error"],
             "status.info": palette["info"],
+            "status.running": palette.get("running", palette["warning"]),
+            "status.service-running": palette.get("running", palette["success"]),
+            "status.neutral": palette.get("neutral", palette["info"]),
             "filter": palette["info"],
         }
     )
@@ -154,19 +169,40 @@ def _status_label(status):
 
 
 def _status_style(status):
-    if status["completed_status"] in _FAILURE_STATUSES - {"partial"} or status[
-        "attempt_status"
-    ] in _FAILURE_STATUSES - {"partial"}:
-        return "class:status.error"
-    if status["activity"] in _ACTIVE_STATUSES:
+    completed = status["completed_status"].casefold()
+    attempt = status["attempt_status"].casefold()
+    if status["activity"] == "running":
+        return "class:status.running"
+    if status["activity"] in _ACTIVE_STATUSES or completed == "timed_out":
         return "class:status.warning"
+    if completed in _FAILURE_STATUSES or attempt in _FAILURE_STATUSES:
+        return "class:status.error"
     if status["freshness"] == "stale":
         return "class:status.error"
-    if status["completed_status"] == "partial":
+    if completed in _WARNING_STATUSES or attempt == "timed_out":
         return "class:status.warning"
-    if status["completed_status"] in {"success", "dry_run"}:
+    if completed in {"success", "dry_run"}:
         return "class:status.success"
-    return "class:status.info"
+    return "class:status.neutral"
+
+
+def _result_style(result):
+    result = result.casefold()
+    if result in _FAILURE_STATUSES:
+        return "class:status.error"
+    if result in _WARNING_STATUSES:
+        return "class:status.warning"
+    if result in {"success", "dry_run"}:
+        return "class:status.success"
+    return "class:status.neutral"
+
+
+def _freshness_style(freshness):
+    if freshness == "stale":
+        return "class:status.error"
+    if freshness == "fresh":
+        return "class:status.success"
+    return "class:status.neutral"
 
 
 def _format_timestamp(timestamp):
@@ -192,10 +228,18 @@ def _format_duration(seconds):
 
 
 def _task_rows(tasks, state, now=None):
-    return [
-        (task, task_status(task, state, now))
-        for task in sorted(tasks, key=lambda item: item.name.casefold())
-    ]
+    rows = []
+    for task in sorted(tasks, key=lambda item: item.name.casefold()):
+        status = task_status(task, state, now)
+        status["unlock_status"] = state.get(task.name, "unlock_status", fallback="")
+        status["unlock_exit_code"] = state.get(task.name, "unlock_exit_code", fallback="")
+        status["unlock_log_file"] = state.get(task.name, "unlock_log_file", fallback="")
+        for operation in ("maintenance_check", "maintenance_prune"):
+            for field in ("status", "exit_code", "log_file"):
+                key = f"{operation}_{field}"
+                status[key] = state.get(task.name, key, fallback="")
+        rows.append((task, status))
+    return rows
 
 
 def _visible_rows(rows, query):
@@ -203,6 +247,81 @@ def _visible_rows(rows, query):
     if not query:
         return rows
     return [(task, status) for task, status in rows if query in task.name.casefold()]
+
+
+def _summary_fragments(rows):
+    running = sum(
+        status["activity"] == "running"
+        or status.get("maintenance_check_status") == "running"
+        or status.get("maintenance_prune_status") == "running"
+        for _, status in rows
+    )
+    failed = sum(
+        any(status[key].casefold() in _FAILURE_STATUSES for key in ("completed_status", "attempt_status"))
+        for _, status in rows
+    )
+    warning = sum(
+        any(status[key].casefold() in _WARNING_STATUSES for key in ("completed_status", "attempt_status"))
+        for _, status in rows
+    )
+    stale = sum(_is_backup_task(task) and status["freshness"] == "stale" for task, status in rows)
+    missing = sum(_is_backup_task(task) and status["successful_backup_at"] is None for task, status in rows)
+    return [
+        ("class:status.running", f" | Run:{running}"),
+        ("class:status.error" if failed else "class:status.neutral", f" Fail:{failed}"),
+        ("class:status.warning" if warning else "class:status.neutral", f" Warn:{warning}"),
+        ("class:status.warning" if stale else "class:status.neutral", f" Stale:{stale}"),
+        ("class:status.neutral", f" NoBackup:{missing}"),
+    ]
+
+
+_MAINTENANCE_ACTIONS = ("maintenance-check", "maintenance-prune")
+
+
+def _history_entries(config, task, status):
+    section = config[task.name] if config.has_section(task.name) else None
+    history = [
+        entry for entry in _read_run_history(section)
+        if isinstance(entry.get("finished"), (int, float))
+        and math.isfinite(entry["finished"])
+        and isinstance(entry.get("status"), str)
+        and (
+            entry.get("duration") is None
+            or isinstance(entry["duration"], (int, float)) and math.isfinite(entry["duration"])
+        )
+    ]
+    if not history and status["completed_at"] is not None:
+        history = [{
+            "finished": status["completed_at"],
+            "status": status["completed_status"],
+            "duration": status["completed_duration"],
+            "exit_code": None,
+            "log_file": section.get("log_file", fallback="", raw=True)
+            if section and _state_number(section, "started") is None else "",
+        }]
+    return list(reversed(history))
+
+
+def _next_run_text(task, status, service_status, now=None):
+    if not task["schedule"]:
+        return "not scheduled"
+    if service_status != "running":
+        return f"unknown (service {service_status})"
+    if status["activity"] in _ACTIVE_STATUSES:
+        return "after current run"
+    now = now or datetime.now()
+    previous = status["completed_at"]
+    try:
+        reference = datetime.fromtimestamp(previous) if previous is not None else now
+        next_run = task.find_next_run(reference)
+        if next_run and next_run <= now and not _is_scheduled_run_within_window(task, next_run, now.timestamp()):
+            next_run = task.find_next_run(now)
+        if next_run:
+            prefix = "overdue: " if next_run <= now else ""
+            return f"{prefix}{next_run.astimezone().strftime('%Y-%m-%d %H:%M:%S %Z')} (estimate)"
+    except (OSError, OverflowError, TypeError, ValueError):
+        pass
+    return "unknown"
 
 
 def _list_fragments(rows, selected, max_lines):
@@ -216,33 +335,82 @@ def _list_fragments(rows, selected, max_lines):
         task, status = rows[index]
         marker = "> " if index == selected else "  "
         style = "class:selected" if index == selected else ""
-        fragments.append((style, marker))
-        fragments.append((_status_style(status), f"[{_status_label(status)}] "))
+        fragments.append(("", marker))
+        status_style = _status_style(status)
+        if status["activity"] != "running":
+            status_style += " nobold"
+        fragments.append((status_style, f"[{_status_label(status)}] "))
         name = _clean_text(task.name)
         fragments.append((style, f" {name} " if index == selected else name))
         fragments.append(("", "\n"))
     return fragments[:-1]
 
 
-def _detail_fragments(row, log_tail=None):
+def _detail_fragments(row, log_tail=None, *, service_status=None, readiness=None):
     if row is None:
         return [("class:muted", "Select a task to view its status.")]
 
     task, status = row
+    activity_style = (
+        "class:status.neutral" if status["activity"] == "idle"
+        else _status_style(status)
+    )
+    completed_at = _format_timestamp(status["completed_at"])
+    duration = _format_duration(status["completed_duration"])
+    successful_backup_at = _format_timestamp(status["successful_backup_at"])
     lines = [
         ("class:muted", "Activity: "),
-        (_status_style(status), _clean_text(status["activity"])),
+        (activity_style, _clean_text(status["activity"])),
         ("", f" ({_format_duration(status['active_duration'])})\n" if status["active_duration"] is not None else "\n"),
         ("class:muted", "Last result: "),
-        (_status_style(status), _clean_text(status["completed_status"])),
-        ("", f" at {_format_timestamp(status['completed_at'])}\n"),
+        (_result_style(status["completed_status"]), _clean_text(status["completed_status"])),
+        ("", " at "),
+        ("class:status.neutral" if completed_at in {"never", "unknown"} else "", completed_at),
+        ("", "\n"),
         ("class:muted", "Duration: "),
-        ("", f"{_format_duration(status['completed_duration'])}\n"),
+        ("class:status.neutral" if duration == "unknown" else "", duration),
+        ("", "\n"),
         ("class:muted", "Last successful backup: "),
-        ("", f"{_format_timestamp(status['successful_backup_at'])}\n"),
+        ("class:status.neutral" if successful_backup_at in {"never", "unknown"} else "", successful_backup_at),
+        ("", "\n"),
         ("class:muted", "Freshness: "),
-        (_status_style(status), _clean_text(status["freshness"])),
+        (_freshness_style(status["freshness"]), _clean_text(status["freshness"])),
     ]
+    if service_status is not None:
+        lines.extend([
+            ("", "\n"), ("class:muted", "Next run: "),
+            ("", _next_run_text(task, status, service_status)),
+        ])
+    if readiness is not None and _is_backup_task(task):
+        readiness_style = {
+            "ready": "class:status.success",
+            "blocked": "class:status.error",
+        }.get(readiness[0], "class:status.neutral")
+        lines.extend([
+            ("", "\n"), ("class:muted", "Sources (TUI user): "),
+            (readiness_style, _clean_text(readiness[1])),
+            ("", "\n"), ("class:muted", "Repository and credentials: "),
+            ("class:status.neutral", "not checked"),
+        ])
+    if status.get("unlock_status"):
+        unlock = _clean_text(status["unlock_status"])
+        unlock_style = (
+            "class:status.running" if status["unlock_status"] == "running"
+            else _result_style(status["unlock_status"])
+        )
+        if status.get("unlock_exit_code"):
+            unlock += f" (exit {_clean_text(status['unlock_exit_code'])})"
+        lines.extend([("", "\n"), ("class:muted", "Last unlock: "), (unlock_style, unlock)])
+        if status.get("unlock_log_file") not in {"", "-", None}:
+            lines.extend([
+                ("", "\n"), ("class:muted", "Unlock log: "),
+                ("", _clean_text(status["unlock_log_file"])),
+            ])
+    for operation, label in (("maintenance_check", "Last check"), ("maintenance_prune", "Last prune")):
+        result = status.get(f"{operation}_status")
+        if result:
+            style = "class:status.running" if result == "running" else _result_style(result)
+            lines.extend([("", "\n"), ("class:muted", f"{label}: "), (style, _clean_text(result))])
     description = _clean_text(getattr(task, "description", ""))
     if description:
         lines.extend([("", "\n"), ("class:muted", description)])
@@ -259,7 +427,7 @@ def _detail_fragments(row, log_tail=None):
 
 
 def _read_status_file(path):
-    state = ConfigParser()
+    state = ConfigParser(interpolation=None)
     path = Path(path)
     try:
         with path.open(encoding="utf-8") as status_file:
@@ -353,8 +521,18 @@ def run_tui(tasks, status_path, initial_state=None, theme="auto", refresh_interv
         "full_log_source": None,
         "pending_actions": {},
         "action_message": None,
+        "overlay": None,
+        "overlay_index": 0,
+        "confirm_prune": False,
+        "overlay_log_file": None,
+        "log_origin": None,
+        "maintenance_tail_source": None,
+        "readiness": {},
+        "readiness_busy": False,
     }
+    readiness_results = SimpleQueue()
     log_buffer = Buffer(multiline=True, read_only=True)
+    maintenance_log_buffer = Buffer(multiline=True, read_only=True)
     log_search_buffer = Buffer(multiline=False)
 
     def filtered_rows():
@@ -367,7 +545,79 @@ def run_tui(tasks, status_path, initial_state=None, theme="auto", refresh_interv
         state["selected"] = min(state["selected"], len(rows) - 1)
         return rows[state["selected"]]
 
+    def update_readiness():
+        while True:
+            try:
+                name, result = readiness_results.get_nowait()
+            except Empty:
+                break
+            state["readiness"][name] = (*result, time.monotonic())
+            state["readiness_busy"] = False
+
+        row = selected_row()
+        if row is None:
+            return
+        task, _ = row
+        if not _is_backup_task(task):
+            return
+        if not any(task[key] for key in ("required-paths", "required-mountpoints", "required-markers")):
+            state["readiness"][task.name] = ("unknown", "checks not configured", time.monotonic())
+            return
+        current = state["readiness"].get(task.name)
+        if state["readiness_busy"] or (current and time.monotonic() - current[2] < 30):
+            return
+        state["readiness_busy"] = True
+        state["readiness"][task.name] = ("unknown", "checking...", time.monotonic())
+
+        def check_sources():
+            try:
+                task.validate_sources()
+            except SourcePreconditionError as error:
+                result = ("blocked", f"blocked: {error}")
+            except Exception:
+                result = ("unknown", "check unavailable")
+            else:
+                result = ("ready", "checks passed")
+            readiness_results.put((task.name, result))
+            app.invalidate()
+
+        Thread(target=check_sources, daemon=True).start()
+
+    def update_maintenance_log():
+        row = selected_row()
+        if row is None:
+            filename = None
+        else:
+            key = _MAINTENANCE_ACTIONS[state["overlay_index"]].replace("-", "_")
+            filename = row[1].get(f"{key}_log_file")
+        message = None
+        if not filename or filename == "-":
+            source = None
+            message = "No maintenance log available."
+        else:
+            try:
+                path = _task_log_path(Path(status_path).parent / "logs", filename)
+                stat = path.stat()
+                source = (row[0].name, filename, stat.st_mtime_ns, stat.st_size)
+                if source == state["maintenance_tail_source"]:
+                    return
+                message = _read_task_log(
+                    path.parent, path.name,
+                    tail_lines=max(_LOG_TAIL_LINES, app.output.get_size().rows),
+                ) or "No log output yet."
+            except (OSError, UnicodeError, ValueError) as error:
+                source = None
+                message = f"Maintenance log unavailable ({type(error).__name__})."
+        state["maintenance_tail_source"] = source
+        text = _clean_log_text(message.rstrip("\n"))
+        _set_log_buffer_text(
+            maintenance_log_buffer, text, cursor_position=text.rfind("\n") + 1
+        )
+
     def update_log_display(force_full=False):
+        update_readiness()
+        if state["overlay"] == "maintenance":
+            update_maintenance_log()
         row = selected_row()
         if row is None:
             state["log_tail"] = "No task log available."
@@ -380,7 +630,11 @@ def run_tui(tasks, status_path, initial_state=None, theme="auto", refresh_interv
         task, _status = row
         config = state["status_config"]
         section = config[task.name] if config.has_section(task.name) else None
-        filename = section.get("log_file", raw=True, fallback="") if section else ""
+        filename = (
+            state["overlay_log_file"]
+            if state["overlay_log_file"] is not None
+            else section.get("log_file", raw=True, fallback="") if section else ""
+        )
         if not filename or filename == "-":
             state["log_tail"] = "No task log available."
             state["tail_source"] = (task.name, filename, None)
@@ -425,29 +679,49 @@ def run_tui(tasks, status_path, initial_state=None, theme="auto", refresh_interv
                 _set_log_buffer_text(log_buffer, message)
 
     def max_list_lines():
-        return max(1, app.output.get_size().rows - 9)
+        return max(1, app.output.get_size().rows - 10)
 
     def list_text():
         return _list_fragments(filtered_rows(), state["selected"], max_list_lines())
 
     def detail_text():
-        visible_lines = max(1, app.output.get_size().rows - 18)
+        visible_lines = max(1, app.output.get_size().rows - 23)
         tail_lines = state["log_tail"].splitlines()[-visible_lines:]
-        return _detail_fragments(selected_row(), "\n".join(tail_lines))
+        row = selected_row()
+        readiness = state["readiness"].get(row[0].name, ("unknown", "checking...", 0)) if row else None
+        return _detail_fragments(
+            row, "\n".join(tail_lines), service_status=state["service_status"], readiness=readiness
+        )
 
     def title_text():
         service_status = state["service_status"]
         service_style = {
-            "running": "class:status.success",
+            "running": "class:status.service-running",
             "stopped": "class:status.error",
             "unknown": "class:status.warning",
         }[service_status]
         return [
-            ("class:title", " PRestic task status  |  Service: "),
+            ("class:title", " PRestic | Service: "),
             (service_style, service_status.upper()),
-        ]
+        ] + _summary_fragments(state["rows"])
 
     def footer_text():
+        if state["overlay"] == "history":
+            text = "Up/Down select  Enter open log  Esc close"
+            if state["action_message"]:
+                text = f"{state['action_message']}  |  {text}"
+            return [("class:muted", text)]
+        if state["overlay"] == "maintenance":
+            text = (
+                "Confirm snapshot deletion and prune: y yes  n/Esc cancel"
+                if state["confirm_prune"]
+                else "Up/Down select  Enter run  l log  s stop  Esc close"
+            )
+            if state["action_message"]:
+                text = f"{state['action_message']}  |  {text}"
+            return [("class:muted", text)]
+        if state["overlay"] == "task-confirm":
+            return [("class:status.warning", "Run configured snapshot deletion task? y yes  n/Esc cancel")]
         if state["full_log"] and state["log_searching"]:
             text = "Type to search  Enter jump  Esc cancel"
             style = "class:info"
@@ -461,14 +735,14 @@ def run_tui(tasks, status_path, initial_state=None, theme="auto", refresh_interv
             style = "class:muted"
         elif state["help"]:
             text = (
-                "Up/Down select  r run now  s stop  Tab panes  / filter  "
-                "w wrap  ? help  q quit"
+                "Up/Down  r run  s stop  u unlock  h history  m maintenance  "
+                "Tab panes  / filter  w wrap  ? help  q quit"
             )
             style = "class:info"
         else:
             text = (
-                "Up/Down select  r run now  s stop  Tab panes  / filter  "
-                "l full log  ? help  q quit"
+                "Up/Down  r run  s stop  u unlock  h history  m maintenance  "
+                "l log  / filter  ? help  q quit"
             )
             style = "class:muted"
         if state["full_log"] and state["log_search_message"]:
@@ -489,9 +763,66 @@ def run_tui(tasks, status_path, initial_state=None, theme="auto", refresh_interv
     fullscreen_log_control = BufferControl(buffer=log_buffer)
     log_search_control = BufferControl(buffer=log_search_buffer)
     fullscreen_log_search_control = BufferControl(buffer=log_search_buffer)
-    list_control = FormattedTextControl(list_text, focusable=True)
+    list_control = FormattedTextControl(list_text, focusable=True, show_cursor=False)
     detail_control = FormattedTextControl(detail_text, focusable=True)
 
+    def overlay_text():
+        row = selected_row()
+        if row is None:
+            return [("class:muted", "No task selected.")]
+        task, status = row
+        if state["overlay"] == "history":
+            entries = _history_entries(state["status_config"], task, status)
+            if not entries:
+                return [("class:muted", "No recorded runs.")]
+            height = max(1, app.output.get_size().rows - 5)
+            lines = []
+            start = max(0, state["overlay_index"] - height + 1)
+            for index in range(start, min(len(entries), start + height)):
+                entry = entries[index]
+                result = _clean_text(entry["status"])[:80]
+                code = entry.get("exit_code")
+                code_text = f"  exit {code}" if isinstance(code, int) else ""
+                lines.extend([
+                    ("", f"{'> ' if index == state['overlay_index'] else '  '}{_format_timestamp(entry['finished'])}  "),
+                    (_result_style(result), result),
+                    ("", f"  {_format_duration(entry.get('duration'))}{code_text}\n"),
+                ])
+            return lines
+        if state["overlay"] == "task-confirm":
+            return [("class:status.warning", f"Configured task: {_clean_text(task.name)}\n"
+                     "This task can delete snapshots using its configured arguments.")]
+        state["overlay_index"] = min(state["overlay_index"], len(_MAINTENANCE_ACTIONS) - 1)
+        lines = [("class:muted", f"Target: {_clean_text(task.name)} (configured repository)\n\n")]
+        for index, action in enumerate(_MAINTENANCE_ACTIONS):
+            marker = "> " if index == state["overlay_index"] else "  "
+            label = "CHECK" if action == "maintenance-check" else "FORGET --PRUNE (deletes snapshots)"
+            if action == "maintenance-prune" and not task["retention-policy"]:
+                label += " - disabled"
+            key = action.replace("-", "_")
+            result = status.get(f"{key}_status") or "never"
+            style = "class:status.running" if result == "running" else _result_style(result)
+            lines.extend([
+                ("", f"{marker}{label}  "),
+                (style, f"[{_clean_text(result).upper()}]"),
+                ("", "\n"),
+            ])
+        lines.extend([("", "\n"), ("class:muted", "Retention policy:\n")])
+        policy = task["retention-policy"]
+        if not policy:
+            lines.append(("class:status.warning", "  not configured (prune disabled)"))
+        else:
+            for flag, value in zip(policy[::2], policy[1::2]):
+                lines.append(("", f"  {_clean_text(flag)} {_clean_text(value)}\n"))
+        return lines
+
+    overlay_control = FormattedTextControl(overlay_text, focusable=True, show_cursor=False)
+    overlay_window = Window(content=overlay_control, wrap_lines=False, style="class:panel")
+    maintenance_log_window = Window(
+        content=BufferControl(buffer=maintenance_log_buffer, focusable=False),
+        wrap_lines=False,
+        style="class:panel",
+    )
     list_window = Window(content=list_control, wrap_lines=False, style="class:panel")
     detail_window = Window(
         content=detail_control,
@@ -550,7 +881,7 @@ def run_tui(tasks, status_path, initial_state=None, theme="auto", refresh_interv
             Window(
                 FormattedTextControl(title_text),
                 height=1,
-                style="class:tui",
+                style="class:tui bg:default",
             ),
             Frame(
                 VSplit(
@@ -568,22 +899,40 @@ def run_tui(tasks, status_path, initial_state=None, theme="auto", refresh_interv
             ),
             VSplit(
                 [
-                    Frame(list_window, title="Tasks", width=Dimension(weight=1)),
-                    ConditionalContainer(
-                        Frame(
-                            detail_window,
-                            title="Selected task",
-                            width=Dimension(weight=2),
-                        ),
-                        filter=Condition(lambda: not state["full_log"]),
+                    Frame(
+                        HSplit([Window(height=1, style="class:panel"), list_window]),
+                        title="Tasks",
+                        width=Dimension(weight=1),
                     ),
-                    ConditionalContainer(
-                        Frame(
-                            HSplit([log_window, log_search_bar]),
-                            title="Task log",
-                            width=Dimension(weight=2),
-                        ),
-                        filter=Condition(lambda: state["full_log"]),
+                    HSplit(
+                        [
+                            ConditionalContainer(
+                                Frame(
+                                    VSplit(
+                                        [
+                                            Window(width=1, style="class:panel"),
+                                            HSplit([Window(height=1, style="class:panel"), detail_window]),
+                                        ],
+                                        style="class:panel",
+                                    ),
+                                    title="Selected task",
+                                    width=Dimension(weight=2),
+                                ),
+                                filter=Condition(lambda: not state["full_log"]),
+                            ),
+                            ConditionalContainer(
+                                Frame(
+                                    VSplit([
+                                        Window(width=1, style="class:panel"),
+                                        HSplit([Window(height=1, style="class:panel"), log_window, log_search_bar]),
+                                    ], style="class:panel"),
+                                    title="Task log",
+                                    width=Dimension(weight=2),
+                                ),
+                                filter=Condition(lambda: state["full_log"]),
+                            ),
+                        ],
+                        width=Dimension(weight=2),
                     ),
                 ],
                 padding=1,
@@ -594,9 +943,32 @@ def run_tui(tasks, status_path, initial_state=None, theme="auto", refresh_interv
     )
     fullscreen_root = HSplit(
         [
-            Window(FormattedTextControl(title_text), height=1, style="class:tui"),
+            Window(FormattedTextControl(title_text), height=1, style="class:tui bg:default"),
             fullscreen_log_window,
             fullscreen_log_search_bar,
+            Window(FormattedTextControl(footer_text), height=1, style="class:tui"),
+        ],
+        style="class:tui",
+    )
+    def overlay_height():
+        if state["overlay"] != "maintenance":
+            return Dimension(weight=1)
+        row = selected_row()
+        policy_count = len(row[0]["retention-policy"]) // 2 if row else 0
+        return Dimension(preferred=9 + max(1, policy_count), weight=1)
+
+    overlay_root = HSplit(
+        [
+            Window(FormattedTextControl(title_text), height=1, style="class:tui bg:default"),
+            Frame(
+                overlay_window,
+                title=lambda: "Run history" if state["overlay"] == "history" else "Maintenance",
+                height=overlay_height,
+            ),
+            ConditionalContainer(
+                Frame(maintenance_log_window, title="Restic log", height=Dimension(min=3, weight=1)),
+                filter=Condition(lambda: state["overlay"] == "maintenance"),
+            ),
             Window(FormattedTextControl(footer_text), height=1, style="class:tui"),
         ],
         style="class:tui",
@@ -605,12 +977,13 @@ def run_tui(tasks, status_path, initial_state=None, theme="auto", refresh_interv
         [
             ConditionalContainer(
                 main_root,
-                filter=Condition(lambda: not state["log_fullscreen"]),
+                filter=Condition(lambda: not state["log_fullscreen"] and not state["overlay"]),
             ),
             ConditionalContainer(
                 fullscreen_root,
-                filter=Condition(lambda: state["log_fullscreen"]),
+                filter=Condition(lambda: state["log_fullscreen"] and not state["overlay"]),
             ),
+            ConditionalContainer(overlay_root, filter=Condition(lambda: bool(state["overlay"]))),
         ],
         style="class:tui",
     )
@@ -649,16 +1022,23 @@ def run_tui(tasks, status_path, initial_state=None, theme="auto", refresh_interv
             fullscreen_log_search_window,
         )
 
-    def request_selected_action(action):
-        row = selected_row()
-        if row is None:
+    def request_selected_action(action, task=None):
+        row = selected_row() if task is None else None
+        if task is None and row is None:
             state["action_message"] = "No task selected"
             app.invalidate()
             return
 
-        task, _status = row
+        if task is None:
+            task, _status = row
         try:
-            request_id = request_task_control(status_path, task.name, action)
+            if action in _MAINTENANCE_ACTIONS:
+                request_id = request_task_control(
+                    status_path, task.name, action,
+                    maintenance_fingerprint=_maintenance_fingerprint(task, action),
+                )
+            else:
+                request_id = request_task_control(status_path, task.name, action)
         except (OSError, RuntimeError, ValueError, ConfigParserError) as error:
             state["action_message"] = _clean_text(str(error))
         else:
@@ -696,10 +1076,18 @@ def run_tui(tasks, status_path, initial_state=None, theme="auto", refresh_interv
                     state["pending_actions"].pop(request_id, None)
 
     def close_full_log(event):
+        origin = state["log_origin"]
         state["full_log"] = False
         state["log_fullscreen"] = False
         state["log_searching"] = False
-        event.app.layout.focus(list_window)
+        state["overlay_log_file"] = None
+        state["log_origin"] = None
+        if origin:
+            state["overlay"] = origin
+            update_log_display()
+            event.app.layout.focus(overlay_window)
+        else:
+            event.app.layout.focus(list_window)
         event.app.invalidate()
 
     def active_log_window():
@@ -712,6 +1100,156 @@ def run_tui(tasks, status_path, initial_state=None, theme="auto", refresh_interv
             else log_search_window
         )
 
+    def close_overlay(event):
+        state["overlay"] = None
+        state["confirm_prune"] = False
+        event.app.layout.focus(list_window)
+        event.app.invalidate()
+
+    @key_bindings.add(
+        "h",
+        filter=Condition(lambda: not state["overlay"] and not state["full_log"] and not is_filter_focused()),
+    )
+    @key_bindings.add(
+        "m",
+        filter=Condition(lambda: not state["overlay"] and not state["full_log"] and not is_filter_focused()),
+    )
+    def _(event):
+        if selected_row() is None:
+            state["action_message"] = "No task selected"
+            event.app.invalidate()
+            return
+        state["overlay"] = "history" if event.key_sequence[-1].key == "h" else "maintenance"
+        state["overlay_index"] = 0
+        state["confirm_prune"] = False
+        state["action_message"] = None
+        event.app.layout.focus(overlay_window)
+        if state["overlay"] == "maintenance":
+            update_maintenance_log()
+        event.app.invalidate()
+
+    @key_bindings.add("escape", filter=Condition(lambda: bool(state["overlay"])))
+    @key_bindings.add("q", filter=Condition(lambda: bool(state["overlay"])))
+    def _(event):
+        if state["confirm_prune"]:
+            state["confirm_prune"] = False
+            event.app.invalidate()
+        else:
+            close_overlay(event)
+
+    @key_bindings.add("up", filter=Condition(lambda: state["overlay"] in {"history", "maintenance"} and not state["confirm_prune"]))
+    @key_bindings.add("down", filter=Condition(lambda: state["overlay"] in {"history", "maintenance"} and not state["confirm_prune"]))
+    def _(event):
+        row = selected_row()
+        if row is None:
+            return
+        entries = (
+            _history_entries(state["status_config"], *row)
+            if state["overlay"] == "history" else _MAINTENANCE_ACTIONS
+        )
+        delta = -1 if event.key_sequence[-1].key == "up" else 1
+        state["overlay_index"] = max(0, min(len(entries) - 1, state["overlay_index"] + delta))
+        state["action_message"] = None
+        if state["overlay"] == "maintenance":
+            update_maintenance_log()
+        event.app.invalidate()
+
+    def run_maintenance(event):
+        row = selected_row()
+        if row is None:
+            return
+        task, _ = row
+        action = _MAINTENANCE_ACTIONS[state["overlay_index"]]
+        if _service_status(state["status_config"]) != "running":
+            state["action_message"] = "Service is not running"
+        elif action == "maintenance-prune" and not task["retention-policy"]:
+            state["action_message"] = "Set retention-policy before pruning"
+        else:
+            request_selected_action(action, task)
+        state["confirm_prune"] = False
+        event.app.invalidate()
+
+    @key_bindings.add("enter", filter=Condition(lambda: state["overlay"] == "maintenance" and not state["confirm_prune"]))
+    def _(event):
+        row = selected_row()
+        if row:
+            if _MAINTENANCE_ACTIONS[state["overlay_index"]] == "maintenance-prune":
+                if not row[0]["retention-policy"]:
+                    state["action_message"] = "Set retention-policy before pruning"
+                    event.app.invalidate()
+                    return
+                size = app.output.get_size()
+                policy = row[0]["retention-policy"]
+                width = max(len(flag) + len(value) + 5 for flag, value in zip(policy[::2], policy[1::2]))
+                if size.rows < 14 + len(policy) // 2 or getattr(size, "columns", 80) < width:
+                    state["action_message"] = "Enlarge terminal to view retention policy before pruning"
+                    event.app.invalidate()
+                    return
+                state["confirm_prune"] = True
+                event.app.invalidate()
+            else:
+                run_maintenance(event)
+
+    @key_bindings.add("enter", filter=Condition(lambda: state["overlay"] == "history"))
+    def _(event):
+        row = selected_row()
+        entries = _history_entries(state["status_config"], *row) if row else []
+        if not entries or state["overlay_index"] >= len(entries):
+            return
+        filename = entries[state["overlay_index"]].get("log_file")
+        if not isinstance(filename, str) or not filename or filename == "-":
+            state["action_message"] = "No log recorded for this run"
+            event.app.invalidate()
+            return
+        state["overlay_log_file"] = filename
+        state["log_origin"] = "history"
+        state["overlay"] = None
+        state["full_log"] = True
+        update_log_display(force_full=True)
+        event.app.layout.focus(log_window)
+        event.app.invalidate()
+
+    @key_bindings.add("y", filter=Condition(lambda: state["overlay"] == "maintenance" and state["confirm_prune"]))
+    def _(event):
+        run_maintenance(event)
+
+    @key_bindings.add("n", filter=Condition(lambda: state["overlay"] == "maintenance" and state["confirm_prune"]))
+    def _(event):
+        state["confirm_prune"] = False
+        event.app.invalidate()
+
+    @key_bindings.add("l", filter=Condition(lambda: state["overlay"] == "maintenance" and not state["confirm_prune"]))
+    def _(event):
+        row = selected_row()
+        if row is None:
+            return
+        key = _MAINTENANCE_ACTIONS[state["overlay_index"]].replace("-", "_")
+        filename = row[1].get(f"{key}_log_file")
+        if not filename or filename == "-":
+            state["action_message"] = "No maintenance log available"
+            event.app.invalidate()
+            return
+        state["overlay_log_file"] = filename
+        state["log_origin"] = "maintenance"
+        state["overlay"] = None
+        state["full_log"] = True
+        update_log_display(force_full=True)
+        event.app.layout.focus(log_window)
+        event.app.invalidate()
+
+    @key_bindings.add("s", filter=Condition(lambda: state["overlay"] == "maintenance" and not state["confirm_prune"]))
+    def _(event):
+        request_selected_action("stop")
+
+    @key_bindings.add("y", filter=Condition(lambda: state["overlay"] == "task-confirm"))
+    def _(event):
+        request_selected_action("run")
+        close_overlay(event)
+
+    @key_bindings.add("n", filter=Condition(lambda: state["overlay"] == "task-confirm"))
+    def _(event):
+        close_overlay(event)
+
     @key_bindings.add("c-c")
     def _(event):
         event.app.exit()
@@ -719,18 +1257,25 @@ def run_tui(tasks, status_path, initial_state=None, theme="auto", refresh_interv
     @key_bindings.add(
         "r",
         filter=Condition(
-            lambda: not state["full_log"]
+            lambda: not state["overlay"] and not state["full_log"]
             and not is_filter_focused()
             and not is_log_search_focused()
         ),
     )
     def _(event):
-        request_selected_action("run")
+        row = selected_row()
+        if row and row[0].command == ["forget"] and "--prune" in row[0]["args"]:
+            state["overlay"] = "task-confirm"
+            state["action_message"] = None
+            event.app.layout.focus(overlay_window)
+            event.app.invalidate()
+        else:
+            request_selected_action("run")
 
     @key_bindings.add(
         "s",
         filter=Condition(
-            lambda: not state["full_log"]
+            lambda: not state["overlay"] and not state["full_log"]
             and not is_filter_focused()
             and not is_log_search_focused()
         ),
@@ -739,15 +1284,26 @@ def run_tui(tasks, status_path, initial_state=None, theme="auto", refresh_interv
         request_selected_action("stop")
 
     @key_bindings.add(
+        "u",
+        filter=Condition(
+            lambda: not state["overlay"] and not state["full_log"]
+            and not is_filter_focused()
+            and not is_log_search_focused()
+        ),
+    )
+    def _(event):
+        request_selected_action("unlock")
+
+    @key_bindings.add(
         "q",
-        filter=Condition(lambda: state["full_log"] and not is_log_search_focused()),
+        filter=Condition(lambda: not state["overlay"] and state["full_log"] and not is_log_search_focused()),
     )
     def _(event):
         close_full_log(event)
 
     @key_bindings.add(
         "q",
-        filter=Condition(lambda: not state["full_log"] and not is_filter_focused()),
+        filter=Condition(lambda: not state["overlay"] and not state["full_log"] and not is_filter_focused()),
     )
     def _(event):
         event.app.exit()
@@ -760,14 +1316,14 @@ def run_tui(tasks, status_path, initial_state=None, theme="auto", refresh_interv
 
     @key_bindings.add(
         "escape",
-        filter=Condition(lambda: state["full_log"] and not is_log_search_focused()),
+        filter=Condition(lambda: not state["overlay"] and state["full_log"] and not is_log_search_focused()),
     )
     def _(event):
         close_full_log(event)
 
     @key_bindings.add(
         "up",
-        filter=Condition(lambda: not is_filter_focused() and not state["full_log"]),
+        filter=Condition(lambda: not state["overlay"] and not is_filter_focused() and not state["full_log"]),
     )
     def _(event):
         rows = filtered_rows()
@@ -778,7 +1334,7 @@ def run_tui(tasks, status_path, initial_state=None, theme="auto", refresh_interv
 
     @key_bindings.add(
         "down",
-        filter=Condition(lambda: not is_filter_focused() and not state["full_log"]),
+        filter=Condition(lambda: not state["overlay"] and not is_filter_focused() and not state["full_log"]),
     )
     def _(event):
         rows = filtered_rows()
@@ -787,7 +1343,7 @@ def run_tui(tasks, status_path, initial_state=None, theme="auto", refresh_interv
             update_log_display()
             event.app.invalidate()
 
-    @key_bindings.add("tab")
+    @key_bindings.add("tab", filter=Condition(lambda: not state["overlay"]))
     def _(event):
         if state["full_log"]:
             close_full_log(event)
@@ -811,7 +1367,7 @@ def run_tui(tasks, status_path, initial_state=None, theme="auto", refresh_interv
 
     @key_bindings.add(
         "/",
-        filter=Condition(lambda: not state["full_log"] and not is_filter_focused()),
+        filter=Condition(lambda: not state["overlay"] and not state["full_log"] and not is_filter_focused()),
     )
     def _(event):
         event.app.layout.focus(filter_window)
@@ -873,7 +1429,7 @@ def run_tui(tasks, status_path, initial_state=None, theme="auto", refresh_interv
 
     @key_bindings.add(
         "l",
-        filter=Condition(lambda: not is_filter_focused() and not is_log_search_focused()),
+        filter=Condition(lambda: not state["overlay"] and not is_filter_focused() and not is_log_search_focused()),
     )
     def _(event):
         if state["full_log"]:
@@ -897,7 +1453,7 @@ def run_tui(tasks, status_path, initial_state=None, theme="auto", refresh_interv
 
     @key_bindings.add(
         "?",
-        filter=Condition(lambda: not is_filter_focused() and not state["full_log"]),
+        filter=Condition(lambda: not state["overlay"] and not is_filter_focused() and not state["full_log"]),
     )
     def _(event):
         state["help"] = not state["help"]
@@ -905,7 +1461,7 @@ def run_tui(tasks, status_path, initial_state=None, theme="auto", refresh_interv
 
     @key_bindings.add(
         "w",
-        filter=Condition(lambda: not is_filter_focused() and not is_log_search_focused()),
+        filter=Condition(lambda: not state["overlay"] and not is_filter_focused() and not is_log_search_focused()),
     )
     def _(event):
         if state["full_log"]:

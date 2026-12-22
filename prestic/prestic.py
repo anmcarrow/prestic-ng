@@ -9,6 +9,7 @@ import stat
 import time
 import mimetypes
 import json
+import hashlib
 import html
 import urllib.parse
 import re
@@ -48,6 +49,23 @@ except:
 PROG_NAME = "prestic"
 PROG_ICON_PATH = Path(__file__).parent / "icon.png"
 PROG_BUILD = "$Format:%h$"
+_RUN_HISTORY_LIMIT = 50
+
+
+def _read_run_history(section):
+    if not section:
+        return []
+    try:
+        history = json.loads(section.get("run_history", "[]", raw=True))
+    except (TypeError, ValueError):
+        return []
+    if not isinstance(history, list):
+        return []
+    return [entry for entry in history if isinstance(entry, dict)][-_RUN_HISTORY_LIMIT:]
+
+
+def _encode_run_history(history):
+    return json.dumps(history[-_RUN_HISTORY_LIMIT:], separators=(",", ":")).replace("%", "\\u0025")
 
 
 def _parse_schedule(schedule):
@@ -132,6 +150,27 @@ class SourcePreconditionError(Exception):
     """A required backup source is missing or unavailable."""
 
 
+def _retention_args(policy):
+    allowed = {
+        "--keep-last", "--keep-hourly", "--keep-daily", "--keep-weekly",
+        "--keep-monthly", "--keep-yearly",
+    }
+    arguments = []
+    tokens = iter(policy)
+    for token in tokens:
+        if not isinstance(token, str):
+            raise ValueError("retention policy options must be strings")
+        flag, separator, value = token.partition("=")
+        if flag not in allowed:
+            raise ValueError(f"unsupported retention policy option: {flag}")
+        if not separator:
+            value = next(tokens, "")
+        if not isinstance(value, str) or not value.isascii() or not value.isdigit() or int(value) < 1:
+            raise ValueError(f"retention option {flag} requires a positive integer")
+        arguments.extend([flag, value])
+    return arguments
+
+
 if sys.platform == "win32" and os.getenv("APPDATA") and Path(os.environ["APPDATA"]).exists():
     _DEFAULT_PROG_HOME = Path(os.environ["APPDATA"]).joinpath(PROG_NAME)
 else:
@@ -152,6 +191,7 @@ class Profile:
         ("executable", "list", None, ["restic"]),
         ("command", "list", None, []),
         ("args", "list", None, []),
+        ("retention-policy", "list", None, []),
         ("schedule", "str", None, None),
         ("missed-run-window", "duration", None, None),
         ("required-paths", "list", None, []),
@@ -210,7 +250,10 @@ class Profile:
         key = self._keymap.get(key, key)
         datatype = self._types.get(key)
         if datatype == "list":
-            self._properties[key] = shlex.split(value) if type(value) is str else list(value)
+            items = shlex.split(value) if type(value) is str else list(value)
+            if key == "retention-policy":
+                items = _retention_args(items)
+            self._properties[key] = items
         elif datatype == "bool":
             self._properties[key] = value in [True, "true", "on", "yes", "1"]
         elif datatype == "size":  # if unit is not specified, KB is assumed.
@@ -476,11 +519,27 @@ def _atomic_write_private_text(path, text):
 _TASK_CONTROL_ID = re.compile(r"[0-9a-f]{32}\Z")
 
 
-def request_task_control(status_path, task_name, action):
-    if not isinstance(action, str) or action not in {"run", "stop"}:
+def _maintenance_fingerprint(task, action):
+    value = json.dumps(
+        [task["repository"], action, task["retention-policy"]],
+        ensure_ascii=True,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(value.encode("ascii")).hexdigest()
+
+
+def request_task_control(
+    status_path, task_name, action, *, maintenance_fingerprint=None
+):
+    if not isinstance(action, str) or action not in {"run", "stop", "unlock", "maintenance-check", "maintenance-prune"}:
         raise ValueError(f"unsupported task action: {action}")
     if not isinstance(task_name, str) or not task_name:
         raise ValueError("task name must be a non-empty string")
+    if action.startswith("maintenance-") and (
+        not isinstance(maintenance_fingerprint, str)
+        or not re.fullmatch(r"[0-9a-f]{64}", maintenance_fingerprint)
+    ):
+        raise ValueError("maintenance requires a configuration fingerprint")
 
     state = ConfigParser()
     try:
@@ -514,6 +573,8 @@ def request_task_control(status_path, task_name, action):
         "control_token": control_token,
         "created_at": time.time(),
     }
+    if maintenance_fingerprint is not None:
+        request["maintenance_fingerprint"] = maintenance_fingerprint
     _atomic_write_private_text(
         control_dir / f"request-{request_id}.json",
         json.dumps(request, separators=(",", ":")),
@@ -854,6 +915,23 @@ def task_status(task, state, now=None):
     }
 
 
+def _history_with_legacy(task, state):
+    section = state[task.name] if state is not None and state.has_section(task.name) else None
+    history = _read_run_history(section)
+    if section and not history:
+        previous = task_status(task, state)
+        if previous["completed_at"] is not None:
+            history.append({
+                "finished": previous["completed_at"],
+                "status": previous["completed_status"],
+                "duration": previous["completed_duration"],
+                "exit_code": None,
+                "log_file": section.get("log_file", fallback="", raw=True)
+                if _state_number(section, "started") is None else "",
+            })
+    return history
+
+
 def _is_scheduled_run_within_window(task, scheduled_for, now):
     timestamps = _local_wall_timestamps(scheduled_for)
     if not timestamps:
@@ -911,7 +989,7 @@ class BaseHandler:
 
     def load_config(self):
         config = ConfigParser()
-        status = ConfigParser()
+        status = ConfigParser(interpolation=None)
         config.optionxform = lambda x: str(x) if x.startswith("env.") else x.lower()
 
         if config.read(self.config_file):
@@ -959,14 +1037,45 @@ class BaseHandler:
             started = section.getfloat("started", fallback=0) if section else 0
             state_values = {"started": 0, "pid": 0} if self.recover_interrupted_runs else {}
             if section:
+                if (
+                    self.recover_interrupted_runs
+                    and not self.running
+                    and section.get("unlock_status", fallback="") == "running"
+                ):
+                    state_values.update({
+                        "unlock_status": "interrupted",
+                        "unlock_finished": time.time(),
+                        "unlock_exit_code": "",
+                    })
+                    interrupted_tasks = True
+                for operation in ("maintenance_check", "maintenance_prune"):
+                    if (
+                        self.recover_interrupted_runs and not self.running
+                        and section.get(f"{operation}_status", fallback="") == "running"
+                    ):
+                        state_values.update({
+                            f"{operation}_status": "interrupted",
+                            f"{operation}_finished": time.time(),
+                            f"{operation}_exit_code": "",
+                        })
+                        interrupted_tasks = True
                 if started > 0 and self.recover_interrupted_runs:
                     now = time.time()
+                    history = _history_with_legacy(task, status)
+                    history.append({
+                        "finished": now,
+                        "status": "interrupted",
+                        "duration": max(0, now - started),
+                        "exit_code": None,
+                        "log_file": section.get("log_file", fallback="", raw=True),
+                    })
                     state_values.update(
                         {
                             "last_run_started": started,
                             "last_run_status": "interrupted",
                             "last_run_finished": now,
                             "last_run_duration": max(0, now - started),
+                            "run_history": _encode_run_history(history),
                         }
                     )
                     interrupted_tasks = True
@@ -1069,6 +1178,7 @@ class ServiceHandler(BaseHandler):
         self._active_task_lock = Lock()
         self._active_task_name = None
         self._pending_manual_tasks = []
+        self._pending_manual_guards = {}
         self._control_token = uuid.uuid4().hex
         self._active_process_lock = Lock()
         self._termination_lock = Lock()
@@ -1108,26 +1218,55 @@ class ServiceHandler(BaseHandler):
             self._task_cancelled = True
             return True
 
-    def _queue_manual_task(self, task):
+    def _queue_manual_task(self, task, action="run", *, guard=None):
+        if action not in {"run", "unlock", "maintenance-check", "maintenance-prune"}:
+            raise ValueError(f"unsupported queued action: {action}")
         with self._active_task_lock:
             if self._active_task_name == task.name:
                 return False, f"{task.name} is already running"
-            if task.name in self._pending_manual_tasks:
+            if any(name == task.name for name, _ in self._pending_manual_tasks):
                 return False, f"{task.name} is already queued"
-            self._pending_manual_tasks.append(task.name)
+            self._pending_manual_tasks.append((task.name, action))
+            if guard is not None:
+                if not hasattr(self, "_pending_manual_guards"):
+                    self._pending_manual_guards = {}
+                self._pending_manual_guards[task.name] = guard
         self._scheduler_event.set()
-        return True, f"Run queued for {task.name}"
+        return True, f"{action.title()} queued for {task.name}"
+
+    def _gui_task_action(self, task, action):
+        if action == "stop":
+            success = self.cancel_task(task.name)
+            message = (
+                f"Stop requested for {task.name}" if success
+                else f"{task.name} is not running"
+            )
+        else:
+            success, message = self._queue_manual_task(task, action)
+        if task["notifications"] or not success:
+            self.notify(message)
+        return success, message
 
     def _next_manual_task(self):
         with self._active_task_lock:
             while self._pending_manual_tasks:
-                task_name = self._pending_manual_tasks[0]
+                task_name, action = self._pending_manual_tasks[0]
                 task = next((task for task in self.tasks if task.name == task_name), None)
-                if task:
-                    return task
+                guards = getattr(self, "_pending_manual_guards", {})
+                guard = guards.get(task_name)
+                if task and (guard is None or self._maintenance_guard_matches(task, *guard)):
+                    return task, action
                 self._pending_manual_tasks.pop(0)
-                logging.warning("Queued task %s no longer exists", task_name)
+                guards.pop(task_name, None)
+                logging.warning("Queued task %s no longer matches the service configuration", task_name)
             return None
+
+    def _maintenance_guard_matches(self, task, action, fingerprint):
+        return bool(
+            task["repository"] and action in {"maintenance-check", "maintenance-prune"}
+            and (action != "maintenance-prune" or task["retention-policy"])
+            and _maintenance_fingerprint(task, action) == fingerprint
+        )
 
     def _terminate_active_process(self, *, cancelled):
         lock = getattr(self, "_termination_lock", None)
@@ -1221,10 +1360,20 @@ class ServiceHandler(BaseHandler):
                 (task for task in self.tasks if task.name == task_name),
                 None,
             )
-            if task is None:
+            if not isinstance(action, str):
+                success, message = False, "Unsupported task action"
+            elif task is None:
                 success, message = False, "Task is not configured in this service"
+            elif action in {"maintenance-check", "maintenance-prune"}:
+                guard = (action, request.get("maintenance_fingerprint"))
+                if not self._maintenance_guard_matches(task, *guard):
+                    success, message = False, "Maintenance task or repository no longer matches"
+                else:
+                    success, message = self._queue_manual_task(task, action, guard=guard)
             elif action == "run":
                 success, message = self._queue_manual_task(task)
+            elif action == "unlock":
+                success, message = self._queue_manual_task(task, "unlock")
             elif action == "stop":
                 success = self.cancel_task(task.name)
                 message = (
@@ -1450,14 +1599,28 @@ class ServiceHandler(BaseHandler):
             names = {urllib.parse.quote(task.name, safe="")}
             if not any(char in task.name for char in "/\\%"):
                 names.add(task.name)
+            timestamp_pattern = r"^\d{4}\.\d{2}\.\d{2}_\d{2}\.\d{2}-"
             patterns = [
-                re.compile(r"^\d{4}\.\d{2}\.\d{2}_\d{2}\.\d{2}-" + re.escape(name) + r"\.txt$")
+                re.compile(timestamp_pattern + re.escape(name) + r"\.txt$")
                 for name in names
             ]
+            patterns.append(re.compile(
+                timestamp_pattern + r"@[0-9a-f]{32}@"
+                + re.escape(urllib.parse.quote(task.name, safe="")) + r"\.txt$"
+            ))
+            other_names = {
+                name
+                for other in getattr(self, "tasks", [])
+                if other.name != task.name
+                for name in (other.name, urllib.parse.quote(other.name, safe=""))
+            }
             for log_file in log_dir.iterdir():
                 if log_file.is_symlink() or not log_file.is_file():
                     continue
                 if not any(pattern.fullmatch(log_file.name) for pattern in patterns):
+                    continue
+                if any(re.fullmatch(timestamp_pattern + re.escape(name) + r"\.txt$", log_file.name)
+                       for name in other_names):
                     continue
                 if log_file.stat().st_mtime < cutoff_date.timestamp():
                     logging.info(f"Deleting old log file: {log_file}")
@@ -1479,7 +1642,8 @@ class ServiceHandler(BaseHandler):
             try:
                 manual_task = self._next_manual_task()
                 if manual_task:
-                    self.run_task(manual_task)
+                    task, action = manual_task
+                    self.run_task(task, action=action, queued=True)
                     continue
                 for task in self.tasks:
                     if self._next_manual_task():
@@ -1582,7 +1746,7 @@ class ServiceHandler(BaseHandler):
             logging.error(f"webui error: {type(e).__name__} '{e}'")
             self.notify(str(e), "Webui couldn't start")
 
-    def run_task(self, task):
+    def run_task(self, task, action="run", *, queued=False):
         task_finished = getattr(self, "_task_finished", None)
         if task_finished:
             task_finished.clear()
@@ -1594,15 +1758,19 @@ class ServiceHandler(BaseHandler):
                     task_cancel_event.clear()
                 self._task_cancelled = False
                 self._active_task_name = task.name
-                self._pending_manual_tasks = [
-                    pending for pending in self._pending_manual_tasks
-                    if pending != task.name
-                ]
+                if queued:
+                    self._pending_manual_tasks.remove((task.name, action))
+                    getattr(self, "_pending_manual_guards", {}).pop(task.name, None)
         else:
             self._task_cancelled = False
             self._active_task_name = task.name
         try:
-            self._run_task(task)
+            if action == "unlock":
+                self._run_unlock(task)
+            elif action in {"maintenance-check", "maintenance-prune"}:
+                self._run_maintenance(task, action)
+            else:
+                self._run_task(task)
         finally:
             if lock:
                 with lock:
@@ -1614,10 +1782,99 @@ class ServiceHandler(BaseHandler):
             if task_finished:
                 task_finished.set()
 
+    def _run_unlock(self, task):
+        self._run_repository_operation(task, "unlock", ["unlock"])
+
+    def _run_maintenance(self, task, action):
+        if action == "maintenance-check":
+            self._run_repository_operation(task, "maintenance_check", ["check"])
+        elif action == "maintenance-prune":
+            policy = _retention_args(task["retention-policy"])
+            if not policy:
+                raise ValueError("Cannot prune without a retention policy")
+            self._run_repository_operation(
+                task, "maintenance_prune", ["forget", *policy, "--prune"]
+            )
+        else:
+            raise ValueError(f"unsupported maintenance action: {action}")
+
+    def _run_repository_operation(self, task, operation, command):
+        log_file = Path(
+            PROG_HOME, "logs",
+            f"{urllib.parse.quote(task.name, safe='')}-{operation}-{uuid.uuid4().hex}.txt",
+        )
+        log_fd = None
+        try:
+            _ensure_private_directory(log_file.parent)
+            log_fd = _open_private_text(log_file, encoding="utf-8", errors="replace")
+        except (OSError, ValueError):
+            logging.warning("Could not open private %s log for %s", operation, task.name)
+            log_file = Path("-")
+
+        self.save_state(task.name, {
+            f"{operation}_status": "running",
+            f"{operation}_started": time.time(),
+            f"{operation}_finished": "",
+            f"{operation}_exit_code": "",
+            f"{operation}_log_file": log_file.name,
+        })
+        self.set_status(f"{operation} for {task.name}", True)
+        result = "failed"
+        exit_code = ""
+        process = None
+        try:
+            if self.cancel_event.is_set() or self._task_cancel_event.is_set():
+                result = "cancelled"
+            else:
+                process = task.run(
+                    command, stdout=log_fd if log_fd else subprocess.DEVNULL,
+                    stderr=STDOUT, update_schedule=False,
+                )
+                self._set_active_process(process)
+                while process.poll() is None:
+                    if self.cancel_event.is_set() or self._task_cancel_event.is_set():
+                        self._terminate_active_process(cancelled=True)
+                    self._task_cancel_event.wait(0.25)
+                exit_code = process.wait()
+                result = "cancelled" if self._task_cancelled else (
+                    "success" if exit_code == 0 else "failed"
+                )
+        except OSError:
+            logging.exception("Could not run Restic %s for task %s", operation, task.name)
+            if log_fd:
+                try:
+                    log_fd.write("Unable to start or monitor Restic unlock.\n")
+                except OSError:
+                    pass
+        finally:
+            process_running = process is not None and process.poll() is None
+            if os.name == "posix" and isinstance(process, Popen):
+                process_running = _process_group_is_running(process.pid)
+            if process_running:
+                self._terminate_active_process(cancelled=False)
+            self._set_active_process(None)
+            if log_fd:
+                try:
+                    log_fd.close()
+                except OSError:
+                    logging.warning("Could not close private %s log for %s", operation, task.name)
+            self.save_state(task.name, {
+                f"{operation}_status": result,
+                f"{operation}_finished": time.time(),
+                f"{operation}_exit_code": exit_code,
+            })
+            self.set_status(f"{operation} for {task.name}: {result}")
+            if task["notifications"]:
+                self.notify(f"{operation.replace('_', ' ').title()} for {task.name}: {result}")
+
     def _run_task(self, task):
+        previous_history = _history_with_legacy(task, getattr(self, "state", None))
         try:
             safe_name = urllib.parse.quote(task.name, safe="")
-            log_file = Path(PROG_HOME, "logs", f"{time.strftime('%Y.%m.%d_%H.%M')}-{safe_name}.txt")
+            log_file = Path(
+                PROG_HOME, "logs",
+                f"{time.strftime('%Y.%m.%d_%H.%M')}-@{uuid.uuid4().hex}@{safe_name}.txt",
+            )
             _ensure_private_directory(log_file.parent)
             log_fd = _open_private_text(log_file, encoding="utf-8", errors="replace")
         except (OSError, ValueError):
@@ -1902,6 +2159,17 @@ class ServiceHandler(BaseHandler):
             "last_completed_exit_code": ret,
             "last_completed_duration": max(0, finished_at - started_at),
         }
+        state = getattr(self, "state", None)
+        section = state[task.name] if state is not None and state.has_section(task.name) else None
+        history = _read_run_history(section) or previous_history
+        history.append({
+            "finished": finished_at,
+            "status": run_status,
+            "duration": max(0, finished_at - started_at),
+            "exit_code": ret,
+            "log_file": log_file.name if log_file.name != "-" else "",
+        })
+        state_values["run_history"] = _encode_run_history(history)
         if _is_successful_backup(task, run_status):
             state_values["last_successful_backup"] = finished_at
             state_values["stale_notified"] = ""
@@ -1963,12 +2231,21 @@ class ServiceHandler(BaseHandler):
                     return lambda: fn(arg)
 
                 def on_run_now_click(task):
-                    if task["notifications"]:
-                        self.notify(f"The task {task.name} will run next")
-                    task.next_run = datetime.now()
+                    self._gui_task_action(task, "run")
+
+                def on_unlock_click(task):
+                    self._gui_task_action(task, "unlock")
+
+                def on_stop_click(task):
+                    self._gui_task_action(task, "stop")
 
                 def on_log_click(task):
                     if log_file := self.state[task.name].get("log_file", ""):
+                        os_open_url(Path(PROG_HOME, "logs", log_file))
+
+                def on_unlock_log_click(task):
+                    log_file = self.state.get(task.name, "unlock_log_file", fallback="")
+                    if log_file and log_file != "-" and Path(log_file).name == log_file:
                         os_open_url(Path(PROG_HOME, "logs", log_file))
 
                 def tasks_menu():
@@ -1996,13 +2273,20 @@ class ServiceHandler(BaseHandler):
                                 lambda: 1,
                             ),
                             pystray.MenuItem(f"Freshness: {status['freshness']}", lambda: 1),
+                            pystray.MenuItem(
+                                f"Last unlock: {self.state.get(task.name, 'unlock_status', fallback='never')}",
+                                lambda: 1,
+                            ),
                             pystray.Menu.SEPARATOR,
                             pystray.MenuItem(f"Next run: {time_diff(task.next_run)}", lambda: 1),
                             pystray.MenuItem(
                                 f"Last log: {time_diff(task.last_run)}", make_cb(on_log_click, task)
                             ),
+                            pystray.MenuItem("Last unlock log", make_cb(on_unlock_log_click, task)),
                             pystray.Menu.SEPARATOR,
                             pystray.MenuItem("Run Now", make_cb(on_run_now_click, task)),
+                            pystray.MenuItem("Stop", make_cb(on_stop_click, task)),
+                            pystray.MenuItem("Unlock stale locks", make_cb(on_unlock_click, task)),
                         )
                         yield pystray.MenuItem(task.name, task_menu)
 
