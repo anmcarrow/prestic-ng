@@ -1,0 +1,58 @@
+name: Check Python releases
+
+on:
+  schedule:
+    - cron: "37 8 * * 2"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: python-release-check
+  cancel-in-progress: false
+
+jobs:
+  propose:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: dev
+          persist-credentials: true
+      - name: Detect stable Python release
+        id: detect
+        run: |
+          version="$(python3 scripts/check-python-release.py)"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Create draft PR
+        if: steps.detect.outputs.version != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.detect.outputs.version }}
+        run: |
+          set -eu
+          printf '%s\n' "$VERSION" | grep -Eq '^3\.[0-9]+$'
+          branch="automation/python-$VERSION"
+          if [ -n "$(git ls-remote --heads origin "refs/heads/$branch")" ]; then
+            echo "Branch $branch already exists; leaving it untouched."
+            exit 0
+          fi
+          if [ "$(gh pr list --base dev --head "$branch" --state all --json number --jq 'length')" != 0 ]; then
+            echo "A PR for $branch already exists; leaving it untouched."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -c "$branch"
+          git add -- .github/workflows/ci.yml
+          git commit -m "Test Python $VERSION"
+          git push origin "HEAD:refs/heads/$branch"
+          if ! gh pr create --draft --base dev --head "$branch" \
+              --title "Test Python $VERSION" \
+              --body "Tests Python $VERSION on Linux, macOS and Windows. This does not yet declare support. Check all CI results, dependency availability, FreeBSD and Amazon Linux separately before adding classifiers or documentation. GitHub may require approval to run workflows created with GITHUB_TOKEN. For CI triage details, see $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/dev/docs/development.md#automated-ci-triage."; then
+            echo "::error::Could not create PR; branch $branch was retained. Check Actions PR permissions and create the draft PR manually."
+            exit 1
+          fi

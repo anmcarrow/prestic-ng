@@ -98,6 +98,44 @@ class ProcessLifecycleTests(unittest.TestCase):
             handler.run_task(task, action="maintenance-prune")
         task.run.assert_not_called()
 
+    def test_journal_rotation_runs_after_failed_backup_and_unlock(self):
+        with tempfile.TemporaryDirectory() as temporary, patch(
+            "prestic.prestic.PROG_HOME", Path(temporary)
+        ):
+            handler = self.make_handler()
+            handler.prune_old_logs = ServiceHandler.prune_old_logs.__get__(handler)
+            handler._task_cancel_event = Event()
+            task = self.make_task(**{"last_journals": 1})
+            task.run = Mock(side_effect=FileNotFoundError())
+            log_dir = Path(temporary, "logs")
+            log_dir.mkdir()
+            old = log_dir / ("backup-maintenance_check-" + "a" * 32 + ".txt")
+            old.write_text("old", encoding="utf-8")
+
+            handler.run_task(task)
+            first = handler.state["backup"]["log_file"]
+            self.assertEqual(handler.state["backup"]["last_run_status"], "failed")
+            self.assertEqual({path.name for path in log_dir.iterdir()}, {first})
+
+            handler.run_task(task, action="unlock")
+            latest = handler.state["backup"]["unlock_log_file"]
+            self.assertEqual(handler.state["backup"]["unlock_status"], "failed")
+            self.assertEqual({path.name for path in log_dir.iterdir()}, {latest})
+
+    def test_scheduler_rotates_journals_at_startup_without_a_scheduled_run(self):
+        handler = self.make_handler()
+        task = self.make_task()
+        handler.tasks = [task]
+        handler.running = True
+        handler._scheduler_event = Mock()
+        handler._scheduler_event.wait.side_effect = lambda _: setattr(handler, "running", False)
+        handler._next_manual_task = Mock(return_value=None)
+        handler.check_stale_tasks = Mock()
+
+        handler.proc_scheduler()
+
+        handler.prune_old_logs.assert_called_once_with(task)
+
     def test_retries_only_transient_backup_failures_with_capped_backoff(self):
         with tempfile.TemporaryDirectory() as temporary:
             handler = self.make_handler()

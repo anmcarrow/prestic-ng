@@ -50,6 +50,8 @@ PROG_NAME = "prestic"
 PROG_ICON_PATH = Path(__file__).parent / "icon.png"
 PROG_BUILD = "$Format:%h$"
 _RUN_HISTORY_LIMIT = 50
+_JOURNAL_OPTIONS = ("keep_journals", "last_journals", "prune-logs-after")
+_DEFAULT_JOURNAL_AGE = 14 * 86400
 
 
 def _read_run_history(section):
@@ -192,6 +194,9 @@ class Profile:
         ("command", "list", None, []),
         ("args", "list", None, []),
         ("retention-policy", "list", None, []),
+        ("keep_journals", "journal-duration", None, None),
+        ("last_journals", "journal-count", None, None),
+        ("prune-logs-after", "journal-days", None, None),
         ("schedule", "str", None, None),
         ("missed-run-window", "duration", None, None),
         ("required-paths", "list", None, []),
@@ -249,7 +254,26 @@ class Profile:
     def __setitem__(self, key, value):
         key = self._keymap.get(key, key)
         datatype = self._types.get(key)
-        if datatype == "list":
+        if key in _JOURNAL_OPTIONS:
+            if datatype == "journal-duration":
+                if isinstance(value, int):
+                    parsed = value
+                else:
+                    match = re.fullmatch(r"\s*([0-9]+)\s*([dwm])\s*", str(value).lower())
+                    if not match:
+                        raise ValueError("keep_journals requires a positive duration in d, w or m")
+                    parsed = int(match.group(1)) * {"d": 86400, "w": 604800, "m": 2592000}[match.group(2)]
+            else:
+                text = str(value).strip()
+                if not text.isascii() or not text.isdigit():
+                    raise ValueError(f"{key} requires a positive integer")
+                parsed = int(text)
+            if parsed <= 0:
+                raise ValueError(f"{key} must be greater than zero")
+            for other in _JOURNAL_OPTIONS:
+                self._properties.pop(other, None)
+            self._properties[key] = parsed
+        elif datatype == "list":
             items = shlex.split(value) if type(value) is str else list(value)
             if key == "retention-policy":
                 items = _retention_args(items)
@@ -284,6 +308,8 @@ class Profile:
 
     def inherit(self, profile):
         for key, value in profile._properties.items():
+            if key in _JOURNAL_OPTIONS and any(self.is_defined(option) for option in _JOURNAL_OPTIONS):
+                continue
             if not self.is_defined(key) and profile.is_defined(key):
                 self[key] = deepcopy(value)
         self._parents.append([profile.name, profile._parents])
@@ -1003,10 +1029,19 @@ class BaseHandler:
 
         status.read(Path(PROG_HOME, "status.ini"))
 
-        self.profiles = {
-            "default": Profile("default"),
-            **{k: Profile(k, dict(config[k])) for k in config.sections()},
-        }
+        def journal_option(keys):
+            return next((key for key in reversed(list(keys)) if key in _JOURNAL_OPTIONS), None)
+
+        self.profiles = {"default": Profile("default")}
+        for name in config.sections():
+            properties = {key: config.get(name, key) for key in config[name]
+                          if key not in _JOURNAL_OPTIONS}
+            # ConfigParser merges DEFAULT into section proxies; retain the
+            # section's own option order before applying global defaults.
+            local = journal_option(config._sections[name])
+            if local:
+                properties[local] = config.get(name, local)
+            self.profiles[name] = Profile(name, properties)
         WebRequestHandler.profiles = self.profiles # Temp hack :()
 
         def resolve_inheritance(name, ancestors=()):
@@ -1026,6 +1061,13 @@ class BaseHandler:
 
         for name in self.profiles:
             resolve_inheritance(name)
+
+        global_journal = journal_option(config.defaults())
+        if global_journal:
+            for name, profile in self.profiles.items():
+                if not any(profile.is_defined(option) for option in _JOURNAL_OPTIONS):
+                    section = name if config.has_section(name) else config.default_section
+                    profile[global_journal] = config.get(section, global_journal)
 
         self.tasks = [t for t in self.profiles.values() if t.command and t.repository]
         self.state = status
@@ -1582,20 +1624,19 @@ class ServiceHandler(BaseHandler):
                     type(error).__name__,
                 )
 
-    def prune_old_logs(self, task):
-        """Delete logs related to the task that are older than the prune-logs-after parameter."""
-        prune_days = task["prune-logs-after"]
-        if not prune_days:
-            logging.info(f"No prune-logs-after parameter set for task {task.name}. Skipping log pruning.")
-            return
-
+    def prune_old_logs(self, task, preserve=None):
+        """Rotate this task's backup and repository-operation logs."""
         try:
             log_dir = Path(PROG_HOME, "logs")
             if not log_dir.exists():
-                logging.info(f"Log directory {log_dir} does not exist. Skipping log pruning.")
                 return
 
-            cutoff_date = datetime.now() - timedelta(days=int(prune_days))
+            count = task["last_journals"] or None
+            age = task["keep_journals"] or None
+            if age is None and task["prune-logs-after"]:
+                age = int(task["prune-logs-after"]) * 86400
+            if age is None and count is None:
+                age = _DEFAULT_JOURNAL_AGE
             names = {urllib.parse.quote(task.name, safe="")}
             if not any(char in task.name for char in "/\\%"):
                 names.add(task.name)
@@ -1608,12 +1649,26 @@ class ServiceHandler(BaseHandler):
                 timestamp_pattern + r"@[0-9a-f]{32}@"
                 + re.escape(urllib.parse.quote(task.name, safe="")) + r"\.txt$"
             ))
+            patterns.append(re.compile(
+                re.escape(urllib.parse.quote(task.name, safe=""))
+                + r"-(?:unlock|maintenance_check|maintenance_prune)-[0-9a-f]{32}\.txt$"
+            ))
             other_names = {
                 name
                 for other in getattr(self, "tasks", [])
                 if other.name != task.name
                 for name in (other.name, urllib.parse.quote(other.name, safe=""))
             }
+            protected = {preserve} if preserve else set()
+            state = getattr(self, "state", None)
+            if state is not None and state.has_section(task.name):
+                section = state[task.name]
+                if section.get("started", "0") not in {"", "0"}:
+                    protected.add(section.get("log_file", "", raw=True))
+                for operation in ("unlock", "maintenance_check", "maintenance_prune"):
+                    if section.get(f"{operation}_status", "") == "running":
+                        protected.add(section.get(f"{operation}_log_file", "", raw=True))
+            candidates = []
             for log_file in log_dir.iterdir():
                 if log_file.is_symlink() or not log_file.is_file():
                     continue
@@ -1622,9 +1677,20 @@ class ServiceHandler(BaseHandler):
                 if any(re.fullmatch(timestamp_pattern + re.escape(name) + r"\.txt$", log_file.name)
                        for name in other_names):
                     continue
-                if log_file.stat().st_mtime < cutoff_date.timestamp():
+                candidates.append((log_file.stat().st_mtime_ns, log_file))
+            candidates.sort(key=lambda item: (item[0], item[1].name), reverse=True)
+            cutoff = time.time() - age if age is not None else None
+            protected_count = sum(path.name in protected for _, path in candidates)
+            index = 0
+            for modified_ns, log_file in candidates:
+                if log_file.name in protected:
+                    continue
+                if (count is not None and index >= max(0, count - protected_count)) or (
+                    cutoff is not None and modified_ns < cutoff * 1_000_000_000
+                ):
                     logging.info(f"Deleting old log file: {log_file}")
                     log_file.unlink()
+                index += 1
         except Exception as e:
             logging.error(f"Error while pruning logs for task {task.name}: {e}")
 
@@ -1633,6 +1699,7 @@ class ServiceHandler(BaseHandler):
         for task in self.tasks:
             logging.info(f"    > {task.name} will next run {time_diff(task.next_run)}")
 
+        next_log_rotation = 0
         while self.running:
             scheduler_event = getattr(self, "_scheduler_event", None)
             if scheduler_event:
@@ -1640,6 +1707,10 @@ class ServiceHandler(BaseHandler):
             next_task = None
             sleep_time = 60
             try:
+                if time.monotonic() >= next_log_rotation:
+                    for task in self.tasks:
+                        self.prune_old_logs(task)
+                    next_log_rotation = time.monotonic() + 86400
                 manual_task = self._next_manual_task()
                 if manual_task:
                     task, action = manual_task
@@ -1771,6 +1842,16 @@ class ServiceHandler(BaseHandler):
                 self._run_maintenance(task, action)
             else:
                 self._run_task(task)
+            state = getattr(self, "state", None)
+            preserve = None
+            if state is not None and state.has_section(task.name):
+                field = {
+                    "unlock": "unlock_log_file",
+                    "maintenance-check": "maintenance_check_log_file",
+                    "maintenance-prune": "maintenance_prune_log_file",
+                }.get(action, "log_file")
+                preserve = state[task.name].get(field, "", raw=True)
+            self.prune_old_logs(task, preserve=preserve)
         finally:
             if lock:
                 with lock:
@@ -2141,7 +2222,6 @@ class ServiceHandler(BaseHandler):
             status_txt = f"task {task.name} was interrupted."
         elif ret == 0:
             status_txt = f"task {task.name} finished successfully."
-            self.prune_old_logs(task)
         else:
             status_txt = f"task {task.name} FAILED with exit code: {ret} !"
             if log_file.exists():

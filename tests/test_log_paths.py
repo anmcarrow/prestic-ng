@@ -2,12 +2,13 @@ import os
 import tempfile
 import time
 import unittest
+from configparser import ConfigParser
 from pathlib import Path
 from threading import Event, Thread
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from prestic.prestic import ServiceHandler
+from prestic.prestic import BaseHandler, Profile, ServiceHandler
 
 
 class FakeTask:
@@ -27,6 +28,145 @@ class FakeTask:
 
 
 class LogPathTests(unittest.TestCase):
+    def test_journal_settings_global_local_order_and_inheritance(self):
+        config = """\
+[DEFAULT]
+last_journals = 9
+keep_journals = 6m
+
+[parent]
+last_journals = 3
+
+[inherited]
+inherit = parent
+
+[local]
+last_journals = 2
+keep_journals = 1w
+
+[reverse]
+keep_journals = invalid
+last_journals = 6
+
+[legacy]
+prune-logs-after = 21
+
+[override-legacy]
+prune-logs-after = 21
+last_journals = 1
+
+[global]
+command = backup
+repository = /repo
+"""
+        with tempfile.TemporaryDirectory() as temporary, patch(
+            "prestic.prestic.PROG_HOME", Path(temporary)
+        ):
+            path = Path(temporary, "config.ini")
+            path.write_text(config, encoding="utf-8")
+            profiles = BaseHandler(path).profiles
+
+        self.assertEqual(profiles["global"]["keep_journals"], 180 * 86400)
+        self.assertIsNone(profiles["global"]["last_journals"])
+        self.assertEqual(profiles["inherited"]["last_journals"], 3)
+        self.assertIsNone(profiles["inherited"]["keep_journals"])
+        self.assertEqual(profiles["local"]["keep_journals"], 7 * 86400)
+        self.assertIsNone(profiles["local"]["last_journals"])
+        self.assertEqual(profiles["reverse"]["last_journals"], 6)
+        self.assertEqual(profiles["legacy"]["prune-logs-after"], 21)
+        self.assertIsNone(profiles["legacy"]["keep_journals"])
+        self.assertEqual(profiles["override-legacy"]["last_journals"], 1)
+        self.assertIsNone(profiles["override-legacy"]["prune-logs-after"])
+
+    def test_invalid_journal_settings_are_rejected(self):
+        for key, value in (
+            ("keep_journals", "0d"), ("keep_journals", "1h"),
+            ("keep_journals", "-1d"), ("last_journals", "0"),
+            ("last_journals", "-1"), ("last_journals", "1.5"),
+        ):
+            with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                Profile("bad", {key: value})
+
+    def test_global_journal_setting_uses_profile_interpolation(self):
+        config = """\
+[DEFAULT]
+journal_period = 14d
+keep_journals = %(journal_period)s
+
+[backup]
+journal_period = 1w
+"""
+        with tempfile.TemporaryDirectory() as temporary, patch(
+            "prestic.prestic.PROG_HOME", Path(temporary)
+        ):
+            path = Path(temporary, "config.ini")
+            path.write_text(config, encoding="utf-8")
+            profiles = BaseHandler(path).profiles
+        self.assertEqual(profiles["backup"]["keep_journals"], 7 * 86400)
+
+    def test_journal_age_rotation_defaults_to_two_weeks_and_includes_maintenance(self):
+        with tempfile.TemporaryDirectory() as temporary, patch(
+            "prestic.prestic.PROG_HOME", Path(temporary)
+        ):
+            log_dir = Path(temporary, "logs")
+            log_dir.mkdir()
+            old = log_dir / ("backup-unlock-" + "a" * 32 + ".txt")
+            recent = log_dir / ("backup-maintenance_check-" + "b" * 32 + ".txt")
+            other = log_dir / ("other-unlock-" + "c" * 32 + ".txt")
+            now = time.time()
+            for path, age in ((old, 15), (recent, 13), (other, 20)):
+                path.write_text("log", encoding="utf-8")
+                os.utime(path, (now - age * 86400, now - age * 86400))
+            handler = ServiceHandler.__new__(ServiceHandler)
+            handler.prune_old_logs(Profile("backup"))
+            self.assertFalse(old.exists())
+            self.assertTrue(recent.exists())
+            self.assertTrue(other.exists())
+
+    def test_count_rotation_combines_log_types_and_protects_active_logs(self):
+        with tempfile.TemporaryDirectory() as temporary, patch(
+            "prestic.prestic.PROG_HOME", Path(temporary)
+        ):
+            log_dir = Path(temporary, "logs")
+            log_dir.mkdir()
+            filenames = [
+                "2026.01.01_00.00-@" + "a" * 32 + "@backup.txt",
+                "backup-unlock-" + "b" * 32 + ".txt",
+                "backup-maintenance_check-" + "c" * 32 + ".txt",
+                "backup-maintenance_prune-" + "d" * 32 + ".txt",
+            ]
+            for index, name in enumerate(filenames):
+                path = log_dir / name
+                path.write_text("log", encoding="utf-8")
+                os.utime(path, (100 + index, 100 + index))
+            handler = ServiceHandler.__new__(ServiceHandler)
+            handler.state = ConfigParser(interpolation=None)
+            handler.state.read_dict({"backup": {
+                "started": "1", "log_file": filenames[0],
+            }})
+            handler.prune_old_logs(Profile("backup", {"last_journals": "2"}))
+            self.assertEqual({path.name for path in log_dir.iterdir()},
+                             {filenames[0], filenames[-1]})
+
+    def test_rotation_does_not_follow_symlinks(self):
+        with tempfile.TemporaryDirectory() as temporary, patch(
+            "prestic.prestic.PROG_HOME", Path(temporary)
+        ):
+            log_dir = Path(temporary, "logs")
+            log_dir.mkdir()
+            target = Path(temporary, "outside.txt")
+            target.write_text("keep", encoding="utf-8")
+            link = log_dir / ("backup-unlock-" + "a" * 32 + ".txt")
+            try:
+                link.symlink_to(target)
+            except OSError:
+                self.skipTest("symlinks unavailable")
+            ServiceHandler.__new__(ServiceHandler).prune_old_logs(
+                Profile("backup", {"last_journals": "1"})
+            )
+            self.assertTrue(link.is_symlink())
+            self.assertEqual(target.read_text(encoding="utf-8"), "keep")
+
     def test_running_task_log_is_flushed_before_the_task_finishes(self):
         with tempfile.TemporaryDirectory() as temporary:
             home = Path(temporary) / "prestic"
