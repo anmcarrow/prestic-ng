@@ -110,6 +110,9 @@ The default configuration file is `~/.prestic/config.ini`, or
 For example:
 
 ```ini
+[DEFAULT]
+keep_journals = 14d
+
 [repository]
 repository = /path/to/restic-repository
 password-file = /path/to/private-password-file
@@ -123,7 +126,7 @@ args =
     --exclude=*.tmp
 schedule = daily at 02:00
 required-paths = /path/to/Documents
-prune-logs-after = 14
+last_journals = 14
 ```
 
 Replace the example paths and prepare the password file and Restic repository
@@ -313,8 +316,20 @@ process.
 Task logs may contain complete Restic output, including sensitive data. Protect
 them and their backups accordingly. If a private log cannot be opened or
 written, Restic output is not redirected to desktop notifications or ordinary
-diagnostics. `prune-logs-after` removes matching old task logs after a
-successful task; it does **not** remove Restic snapshots.
+diagnostics. Journal rotation is configured globally in `[DEFAULT]` or per
+profile. `keep_journals` keeps files by age (`1d`, `14d`, `1w`, `6m`); `m`
+means 30-day months here, unlike the minute unit in other duration settings.
+`last_journals` keeps the specified positive number of files. The two options
+are mutually exclusive: the last one in a section wins, and profile settings
+override inherited and global settings. The default is `keep_journals = 14d`.
+The older `prune-logs-after` setting remains supported as a number of days and
+participates in the same precedence rules.
+
+The limit applies jointly to each task's backup, unlock and maintenance
+logs, including failed runs. Rotation runs at service startup, daily and after
+each operation; active logs are protected. History entries can outlive their
+log files. This does **not** remove Restic snapshots or rotate system service
+logs, which are managed separately by the operating system.
 
 ## Development and distribution
 

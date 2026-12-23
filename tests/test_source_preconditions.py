@@ -92,7 +92,7 @@ class SourcePreconditionTests(unittest.TestCase):
             handler.state.read_string("[backup]\nlast_successful_backup = 42\n")
             handler.gui = None
             handler.set_status = lambda *args, **kwargs: None
-            handler.prune_old_logs = lambda task: None
+            handler.prune_old_logs = lambda task, preserve=None: None
 
             with patch("prestic.prestic.PROG_HOME", root / "home"), patch(
                 "prestic.prestic.Popen"
