@@ -1,4 +1,4 @@
-name: Simulate unsupported Python 3.999
+name: Simulate unsupported Python 3.998
 
 on:
   workflow_dispatch:
@@ -25,7 +25,7 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-          branch="automation/python-3.999"
+          branch="automation/python-3.998"
           if [ -n "$(git ls-remote --heads origin "refs/heads/$branch")" ]; then
             echo "Branch $branch already exists"
             exit 0
@@ -42,7 +42,7 @@ jobs:
           path = Path(".github/workflows/ci.yml")
           text = path.read_text()
           old = 'python: ["3.12", "3.13"]'
-          new = 'python: ["3.12", "3.13", "3.999"]'
+          new = 'python: ["3.12", "3.13", "3.998"]'
           if text.count(old) != 1:
               raise SystemExit("Expected one Python matrix entry")
           path.write_text(text.replace(old, new))
@@ -51,8 +51,8 @@ jobs:
           git add -- .github/workflows/ci.yml
           git diff --cached --check
           git diff --cached --quiet && exit 1
-          git commit -m "Test unsupported Python 3.999"
+          git commit -m "Test unsupported Python 3.998"
           git push origin "HEAD:refs/heads/$branch"
           gh pr create --draft --base dev --head "$branch" \
-            --title "Test unsupported Python 3.999" \
-            --body "Synthetic CI simulation with unsupported Python 3.999. This PR must not be merged or used to publish a release."
+            --title "Test unsupported Python 3.998" \
+            --body "Synthetic CI simulation with unsupported Python 3.998. This PR must not be merged or used to publish a release."
