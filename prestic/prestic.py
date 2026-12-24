@@ -22,6 +22,7 @@ import subprocess
 import uuid
 from argparse import ArgumentParser
 from configparser import ConfigParser, Error as ConfigParserError
+from contextlib import ExitStack
 from copy import deepcopy
 from datetime import datetime, timedelta
 from email.message import EmailMessage
@@ -1949,6 +1950,34 @@ class ServiceHandler(BaseHandler):
                 self.notify(f"{operation.replace('_', ' ').title()} for {task.name}: {result}")
 
     def _run_task(self, task):
+        with ExitStack() as cleanup:
+            try:
+                self._run_task_impl(task, cleanup)
+            except Exception:
+                section = self.state[task.name] if self.state.has_section(task.name) else None
+                started = _state_number(section, "started")
+                if started is not None:
+                    now = time.time()
+                    history = _history_with_legacy(task, self.state)
+                    history.append({
+                        "finished": now,
+                        "status": "interrupted",
+                        "duration": max(0, now - started),
+                        "exit_code": None,
+                        "log_file": section.get("log_file", fallback="", raw=True),
+                    })
+                    self.save_state(task.name, {
+                        "started": 0,
+                        "pid": 0,
+                        "last_run_started": started,
+                        "last_run_status": "interrupted",
+                        "last_run_finished": now,
+                        "last_run_duration": max(0, now - started),
+                        "run_history": _encode_run_history(history),
+                    })
+                raise
+
+    def _run_task_impl(self, task, cleanup):
         previous_history = _history_with_legacy(task, getattr(self, "state", None))
         try:
             safe_name = urllib.parse.quote(task.name, safe="")
@@ -1962,6 +1991,15 @@ class ServiceHandler(BaseHandler):
             logging.warning("Could not open private task log; Restic output will not be recorded")
             log_file = Path("-")
             log_fd = None
+
+        def close_unfinished_log():
+            if log_fd:
+                try:
+                    log_fd.close()
+                except OSError:
+                    logging.warning("Could not finish private task log")
+
+        cleanup.callback(close_unfinished_log)
 
         if _is_backup_task(task):  # and task.verbose < 2:
             log_filter = re.compile(r"^unchanged\\s/")
@@ -2008,11 +2046,6 @@ class ServiceHandler(BaseHandler):
             retry_delay = 10
 
         def try_run(cmd_args=[]):
-            # Change tray icon to running icon
-            if self.gui:
-                self.gui.icon = Image.open(PROG_ICON_PATH.parent / "icon-run.png").convert("RGBA")
-                self.gui.update_menu()
-
             cancel_event = getattr(self, "cancel_event", None)
             task_cancel_event = getattr(self, "_task_cancel_event", None)
             if (
@@ -2028,16 +2061,10 @@ class ServiceHandler(BaseHandler):
             except SourcePreconditionError as error:
                 logging.error("%s", error)
                 task_log(str(error))
-                if self.gui:
-                    self.gui.icon = Image.open(PROG_ICON_PATH).convert("RGBA")
-                    self.gui.update_menu()
                 return None, -1, False, False, False, False
             except OSError:
                 logging.error("Unable to start Restic for task %s", task.name)
                 task_log("Unable to start Restic.")
-                if self.gui:
-                    self.gui.icon = Image.open(PROG_ICON_PATH).convert("RGBA")
-                    self.gui.update_menu()
                 return None, -1, False, False, False, False
 
             last_line = None
@@ -2129,9 +2156,6 @@ class ServiceHandler(BaseHandler):
                 self._set_active_process(None)
                 if reader:
                     reader.join(timeout=1)
-                if self.gui:
-                    self.gui.icon = Image.open(PROG_ICON_PATH).convert("RGBA")
-                    self.gui.update_menu()
 
         last_line, ret, process_started, timed_out, transient_error, permanent_error = try_run()
 
@@ -2198,6 +2222,7 @@ class ServiceHandler(BaseHandler):
             ) = try_run()
 
         task.set_last_run()
+        cleanup.pop_all()
         if log_fd:
             try:
                 log_fd.close()

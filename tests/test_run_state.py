@@ -150,6 +150,31 @@ class RunStateTests(unittest.TestCase):
             self.assertEqual(history[-1]["status"], "interrupted")
             self.assertEqual(history[-1]["duration"], 50)
 
+    def test_restart_recovers_multiple_starts_without_process_pids(self):
+        with tempfile.TemporaryDirectory() as temporary, patch(
+            "prestic.prestic.PROG_HOME", Path(temporary)
+        ), patch("prestic.prestic.time.time", return_value=200):
+            root = Path(temporary)
+            (root / "config.ini").write_text(
+                "[backup]\nrepository=/repo\ncommand=backup\n"
+                "[prune]\nrepository=/repo\ncommand=forget --prune\n",
+                encoding="utf-8",
+            )
+            (root / "status.ini").write_text(
+                "[backup]\nstarted=150\npid=0\nlast_run_status=running\n"
+                "[prune]\nstarted=160\npid=0\nlast_run_status=running\n",
+                encoding="utf-8",
+            )
+
+            ServiceHandler(root / "config.ini")
+            state = ConfigParser()
+            state.read(root / "status.ini")
+            for name in ("backup", "prune"):
+                with self.subTest(task=name):
+                    self.assertEqual(state[name]["started"], "0")
+                    self.assertEqual(state[name]["last_run_status"], "interrupted")
+                    self.assertEqual(json.loads(state[name]["run_history"])[-1]["status"], "interrupted")
+
     def test_state_write_is_atomic_and_keeps_old_file_on_replace_failure(self):
         with tempfile.TemporaryDirectory() as temporary:
             home = Path(temporary)
