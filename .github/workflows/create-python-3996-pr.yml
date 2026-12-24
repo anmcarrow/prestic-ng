@@ -1,0 +1,25 @@
+name: Create Python 3.996 simulation PR
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  create-draft-pr:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          gh pr create \
+            --repo "$GITHUB_REPOSITORY" \
+            --draft \
+            --base dev \
+            --head automation/python-3.996 \
+            --title "Test unsupported Python 3.996" \
+            --body "Synthetic CI simulation with unsupported Python 3.996. This PR must not be merged or used to publish a release."
