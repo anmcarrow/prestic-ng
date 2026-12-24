@@ -133,9 +133,7 @@ def gather(event):
     run = event["workflow_run"]
     if run.get("event") != "pull_request" or run.get("conclusion") != "failure" or run.get("name") not in WORKFLOWS:
         return None
-    owner = repo.split("/", 1)[0]
-    query = urllib.parse.urlencode({"state": "open", "head": f"{owner}:{run['head_branch']}"})
-    prs = github_pages(f"/repos/{repo}/pulls?{query}")
+    prs = github_pages(f"/repos/{repo}/pulls?{urllib.parse.urlencode({'state': 'open'})}")
     matches = [pr for pr in prs if eligible(event, pr)]
     if len(matches) != 1:
         return None

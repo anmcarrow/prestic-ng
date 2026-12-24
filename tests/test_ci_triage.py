@@ -80,8 +80,10 @@ class CITriageTests(unittest.TestCase):
     def test_gather_validates_and_reduces_input(self):
         jobs = [{"conclusion": "failure", "steps": [{"name": "Run uv run --locked python -m unittest",
                                                         "conclusion": "failure"}]}]
-        with patch.object(triage, "github_pages", side_effect=[[self.pr], jobs]):
+        with patch.object(triage, "github_pages", side_effect=[[self.pr], jobs]) as request:
             result = triage.gather(self.event)
+            paths = [call.args[0] for call in request.call_args_list]
+            self.assertTrue(all("head=" not in path for path in paths))
         self.assertEqual(result["metadata"], {"workflow": "tests", "stages": ["tests"]})
         self.assertEqual(result["number"], 7)
         self.assertEqual(result["sha"], self.sha)
