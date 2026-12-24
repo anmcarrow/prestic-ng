@@ -8,8 +8,7 @@
 
 PRestic is a CLI/TUI/GUI profile manager and task scheduler for [Restic](https://restic.net/).
 It runs Restic as a separate processes, supports INI configuration and profile
-inheritance, and provides a system tray and a local snapshot browser. Restic
-must be installed separately.
+inheritance, and provides a system tray and a local snapshot browser.
 
 It's remove the most notorious restic "problem" – the lack of backup orchestration in a simple efficient way. 
 And it's built as a minimalistic single node drop-in backuper only. So if you need a more "production" and elaborated solution, 
@@ -28,7 +27,7 @@ it's probably better to use something like [backrest](https://github.com/garethg
 
 - Python 3.12 or newer.
 - [Restic](https://restic.readthedocs.io/en/stable/020_installation.html)
-  installed and available on `PATH`, or configured with `executable`.
+  available on `PATH`, configured with `executable`, or installed by PRestic.
 - A supported system tray and keyring backend for the respective optional
   features. On Linux, tray support may require an AppIndicator package such as
   `gir1.2-appindicator3-0.1`.
@@ -53,7 +52,22 @@ Install from PyPI:
 python -m pip install prestic-ng
 ```
 
-It is not necessary to install Restic into the Python environment.
+It is not necessary to install Restic into the Python environment. Run
+`prestic --install-restic` to download the latest stable official release into
+the current PRestic data directory's `bin` folder without administrator rights.
+The installer checks the downloaded archive against the release's SHA-256
+checksum; it does not verify the checksum file's signature. Availability
+depends on the official release for the operating system and architecture.
+Installing again replaces PRestic's managed binary but does not update or
+modify a system Restic installation.
+
+PRestic uses Restic from `PATH` first and its managed binary if the default
+`restic` executable is not on `PATH`. Explicitly configured executables are
+preserved. PRestic warns when Restic is absent from `PATH` even if a managed
+or custom executable is available; installation does not change `PATH`.
+The managed binary belongs to the selected `--data-dir`/`PRESTIC_HOME` and
+user; services using another account or data directory need their own
+installation or an accessible configured executable.
 
 ### FreeBSD and Amazon Linux
 
@@ -227,6 +241,9 @@ prestic --status
 
 # Emit the same status in machine-readable JSON
 prestic --status-json
+
+# Install or update PRestic's managed Restic binary
+prestic --install-restic
 ```
 
 The `--` separator lets Restic options pass through the PRestic argument
@@ -235,6 +252,10 @@ and a desktop environment are available. If tray initialization fails, the
 scheduler and web server can still run.
 
 In the TUI, `r`, `s`, and `u` run, stop, and unlock the selected task.
+Press `i` to install Restic; the tray menu also has an **Install Restic** action.
+Both download in the background and report the result. The TUI header and tray
+warn if Restic is not on `PATH`; existing services must be upgraded and
+restarted before they can use the managed binary.
 The tray's task menu provides the same actions. Unlock runs `restic unlock`
 for the selected profile, removing only stale repository locks; it does not
 use `--remove-all`. It waits behind active service tasks and is rejected if

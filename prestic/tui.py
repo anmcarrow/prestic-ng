@@ -32,6 +32,7 @@ from .prestic import (
     request_task_control,
     task_status,
 )
+from .restic_install import ResticInstallError, install_restic, restic_on_path
 
 
 _FAILURE_STATUSES = {"cancelled", "failed", "interrupted"}
@@ -529,6 +530,7 @@ def run_tui(tasks, status_path, initial_state=None, theme="auto", refresh_interv
         "maintenance_tail_source": None,
         "readiness": {},
         "readiness_busy": False,
+        "install_busy": False,
     }
     readiness_results = SimpleQueue()
     log_buffer = Buffer(multiline=True, read_only=True)
@@ -700,10 +702,13 @@ def run_tui(tasks, status_path, initial_state=None, theme="auto", refresh_interv
             "stopped": "class:status.error",
             "unknown": "class:status.warning",
         }[service_status]
-        return [
+        fragments = [
             ("class:title", " PRestic | Service: "),
             (service_style, service_status.upper()),
-        ] + _summary_fragments(state["rows"])
+        ]
+        if not restic_on_path():
+            fragments.append(("class:status.warning", " | Restic not in PATH"))
+        return fragments + _summary_fragments(state["rows"])
 
     def footer_text():
         if state["overlay"] == "history":
@@ -736,13 +741,13 @@ def run_tui(tasks, status_path, initial_state=None, theme="auto", refresh_interv
         elif state["help"]:
             text = (
                 "Up/Down  r run  s stop  u unlock  h history  m maintenance  "
-                "Tab panes  / filter  w wrap  ? help  q quit"
+                "i install Restic  Tab panes  / filter  w wrap  ? help  q quit"
             )
             style = "class:info"
         else:
             text = (
                 "Up/Down  r run  s stop  u unlock  h history  m maintenance  "
-                "l log  / filter  ? help  q quit"
+                "i install Restic  l log  / filter  ? help  q quit"
             )
             style = "class:muted"
         if state["full_log"] and state["log_search_message"]:
@@ -1253,6 +1258,34 @@ def run_tui(tasks, status_path, initial_state=None, theme="auto", refresh_interv
     @key_bindings.add("c-c")
     def _(event):
         event.app.exit()
+
+    @key_bindings.add(
+        "i",
+        filter=Condition(
+            lambda: not state["overlay"] and not state["full_log"]
+            and not is_filter_focused() and not is_log_search_focused()
+        ),
+    )
+    def _(event):
+        if state["install_busy"]:
+            state["action_message"] = "Restic installation is already in progress"
+            event.app.invalidate()
+            return
+        state["install_busy"] = True
+        state["action_message"] = "Installing Restic..."
+
+        def install():
+            try:
+                path, version = install_restic(Path(status_path).parent)
+                state["action_message"] = f"Restic {version} installed at {path}"
+            except ResticInstallError as error:
+                state["action_message"] = _clean_text(str(error))
+            finally:
+                state["install_busy"] = False
+                app.invalidate()
+
+        Thread(target=install, name="install-restic", daemon=True).start()
+        event.app.invalidate()
 
     @key_bindings.add(
         "r",

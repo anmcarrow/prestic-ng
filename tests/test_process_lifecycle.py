@@ -15,6 +15,7 @@ from prestic.prestic import (
     Profile,
     ServiceHandler,
     _maintenance_fingerprint,
+    _open_private_text,
     _terminate_process_tree,
     read_task_control_result,
     request_task_control,
@@ -46,6 +47,57 @@ class ProcessLifecycleTests(unittest.TestCase):
             **options,
         }
         return Profile(name, properties)
+
+    def test_gui_task_starts_and_finishes_without_tray_icon_errors(self):
+        handler = self.make_handler()
+        handler.gui = Mock()
+        handler._task_cancel_event = Event()
+        task = self.make_task()
+        task.run = Mock(return_value=SimpleNamespace(
+            pid=os.getpid(), stdout=iter(["done\n"]), poll=lambda: 0, wait=lambda: 0
+        ))
+
+        with tempfile.TemporaryDirectory() as temporary, patch(
+            "prestic.prestic.PROG_HOME", Path(temporary)
+        ):
+            handler.run_task(task)
+
+        task.run.assert_called_once()
+        self.assertEqual(handler.state["backup"]["last_run_status"], "success")
+        self.assertEqual(handler.state["backup"]["started"], "0")
+
+    def test_unexpected_error_marks_attempt_interrupted_and_closes_journal(self):
+        handler = self.make_handler()
+        handler._task_cancel_event = Event()
+        handler.state.read_dict({"backup": {
+            "last_run": "100", "last_completed_status": "success",
+            "last_successful_backup": "100",
+        }})
+        task = self.make_task()
+        task.run = Mock(side_effect=RuntimeError("unexpected failure"))
+        journals = []
+
+        def open_log(*args, **kwargs):
+            journal = _open_private_text(*args, **kwargs)
+            journals.append(journal)
+            return journal
+
+        with tempfile.TemporaryDirectory() as temporary, patch(
+            "prestic.prestic.PROG_HOME", Path(temporary)
+        ), patch("prestic.prestic._open_private_text", side_effect=open_log):
+            with self.assertRaisesRegex(RuntimeError, "unexpected failure"):
+                handler.run_task(task)
+            self.assertEqual(len(journals), 1)
+            self.assertTrue(journals[0].closed)
+            state = handler.state["backup"]
+            self.assertEqual(state["started"], "0")
+            self.assertEqual(state["pid"], "0")
+            self.assertEqual(state["last_run_status"], "interrupted")
+            self.assertEqual(state["last_completed_status"], "success")
+            self.assertEqual(state["last_successful_backup"], "100")
+            self.assertEqual(json.loads(state["run_history"])[-1]["status"], "interrupted")
+            self.assertEqual(task_status(task, handler.state)["activity"], "idle")
+            self.assertTrue(handler._task_finished.is_set())
 
     def test_retention_policy_is_inherited_and_rejects_unsafe_arguments(self):
         parent = Profile("parent", {"retention-policy": "--keep-daily=7 --keep-weekly 4"})
@@ -691,7 +743,11 @@ class ProcessLifecycleTests(unittest.TestCase):
             def update_menu(self):
                 pass
 
-            def run(self):
+            def run(self, setup=None):
+                if setup:
+                    setup(self)
+                next(item for item in self.menu.items
+                     if isinstance(item, FakeItem) and item.text == "Install Restic").action()
                 tasks_menu = self.menu.items[0].action
                 task_item = next(iter(tasks_menu.items[0]()))
                 actions = {
@@ -716,8 +772,12 @@ class ProcessLifecycleTests(unittest.TestCase):
                 "prestic.prestic.Thread"
             ), patch.object(
                 handler, "_gui_task_action", wraps=handler._gui_task_action
-            ) as action:
+            ) as action, patch.object(handler, "_gui_install_restic") as install, patch.object(
+                handler, "notify"
+            ) as notify, patch("prestic.prestic.restic_on_path", return_value=False):
                 handler.run(None)
+            install.assert_called_once()
+            notify.assert_any_call("Restic is not in PATH. Use Install Restic to install it.", "Restic")
             self.assertEqual(
                 [args[1] for args, _ in action.call_args_list], ["unlock", "stop"]
             )

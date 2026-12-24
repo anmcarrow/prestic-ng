@@ -53,6 +53,8 @@ jobs:
           enable-cache: false
       - run: uv sync --locked --python "${{ matrix.python }}"
       - run: uv run --locked --python "${{ matrix.python }}" python -B -m unittest discover -s tests -q
+      - name: Install and run Restic through CLI
+        run: uv run --locked --python "${{ matrix.python }}" python -B scripts/ci-restic-install-smoke.py
 
   # Test both versions in one job to reduce concurrent macOS runner demand.
   test-macos:
@@ -76,6 +78,8 @@ jobs:
           python-version: "3.13"
       - run: uv sync --locked --python "3.13"
       - run: uv run --locked --python "3.13" python -B -m unittest discover -s tests -q
+      - name: Install and run Restic through CLI
+        run: uv run --locked --python "3.13" python -B scripts/ci-restic-install-smoke.py
 
   freebsd:
     runs-on: ubuntu-latest
@@ -103,6 +107,7 @@ jobs:
             python3.12 -m venv /tmp/prestic-ci-venv
             /tmp/prestic-ci-venv/bin/pip install .
             /tmp/prestic-ci-venv/bin/python -B -m unittest discover -s tests -q
+            /tmp/prestic-ci-venv/bin/python -B scripts/ci-restic-install-smoke.py
             /tmp/prestic-ci-venv/bin/python -B scripts/ci-platform-smoke.py
             sh scripts/ci-freebsd-service.sh /tmp/prestic-ci-venv/bin/python
 
@@ -139,5 +144,6 @@ jobs:
             python3.12 -m venv /tmp/prestic-ci-venv
             /tmp/prestic-ci-venv/bin/pip install .
             /tmp/prestic-ci-venv/bin/python -B -m unittest discover -s tests -q
+            /tmp/prestic-ci-venv/bin/python -B scripts/ci-restic-install-smoke.py
             /tmp/prestic-ci-venv/bin/python -B scripts/ci-platform-smoke.py
           '
