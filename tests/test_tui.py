@@ -42,6 +42,43 @@ from prestic.tui import (
 
 
 class TuiTests(unittest.TestCase):
+    def test_missing_restic_warning_and_install_action(self):
+        test = self
+
+        class ImmediateThread:
+            def __init__(self, target, **_kwargs):
+                self.target = target
+
+            def start(self):
+                self.target()
+
+        class CapturedApplication:
+            def __init__(self, **kwargs):
+                self.layout = kwargs["layout"]
+                self.key_bindings = kwargs["key_bindings"]
+                self.output = SimpleNamespace(get_size=lambda: Size(rows=24, columns=100))
+
+            def invalidate(self):
+                pass
+
+            def run(self, pre_run=None):
+                main_root = self.layout.container.children[0].content
+                title = main_root.children[0].content.text()
+                test.assertIn("Restic not in PATH", "".join(text for _, text in title))
+                binding = [item for item in self.key_bindings.bindings
+                           if item.keys == ("i",) and item.filter()][-1]
+                binding.handler(SimpleNamespace(app=self))
+                footer = main_root.children[-1].content.text()
+                test.assertIn("installed", "".join(text for _, text in footer))
+
+        with tempfile.TemporaryDirectory() as temporary, patch(
+            "prestic.tui.Application", CapturedApplication
+        ), patch("prestic.tui.Thread", ImmediateThread), patch(
+            "prestic.tui.restic_on_path", return_value=False
+        ), patch("prestic.tui.install_restic", return_value=(Path(temporary, "bin", "restic"), "v1.2.3")) as install:
+            run_tui([], Path(temporary, "status.ini"), ConfigParser(), theme="dark")
+            install.assert_called_once_with(Path(temporary))
+
     def test_prune_confirmation_requires_room_to_show_policy_and_log(self):
         test = self
         task = Profile("backup", {

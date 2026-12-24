@@ -13,6 +13,7 @@ import hashlib
 import html
 import urllib.parse
 import re
+import shutil
 import signal
 import tempfile
 import errno
@@ -40,6 +41,8 @@ from urllib.error import URLError
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from base64 import b64decode
+
+from .restic_install import ResticInstallError, install_restic, managed_restic, restic_on_path
 
 try:
     import keyring
@@ -420,6 +423,12 @@ class Profile:
         elif self.command:
             args += self.command
             args += self.args
+
+        if args and args[0] == "restic":
+            path = env.get("PATH", os.environ.get("PATH", os.defpath))
+            managed = managed_restic(PROG_HOME)
+            if not shutil.which("restic", path=path) and managed.is_file() and os.access(managed, os.X_OK):
+                args[0] = str(managed)
 
         return env, args
 
@@ -1229,8 +1238,29 @@ class ServiceHandler(BaseHandler):
         self._task_finished = Event()
         self._task_finished.set()
         self._task_cancelled = False
+        self._restic_install_lock = Lock()
         self.headless = headless
         super().__init__(config_file)
+
+    def _gui_install_restic(self):
+        if not self._restic_install_lock.acquire(blocking=False):
+            self.notify("Restic installation is already in progress.", "Restic")
+            return
+
+        def install():
+            try:
+                path, version = install_restic(PROG_HOME)
+                message = f"Restic {version} installed at {path}"
+            except ResticInstallError as error:
+                message = str(error)
+                logging.error("%s", message)
+            finally:
+                self._restic_install_lock.release()
+            self.notify(message, "Restic")
+            if self.gui:
+                self.gui.update_menu()
+
+        Thread(target=install, name="install-restic", daemon=True).start()
 
     def _set_active_process(self, process):
         lock = getattr(self, "_active_process_lock", None)
@@ -2400,6 +2430,12 @@ class ServiceHandler(BaseHandler):
                     icon=icon,
                     menu=pystray.Menu(
                         pystray.MenuItem("Tasks", pystray.Menu(tasks_menu)),
+                        pystray.MenuItem(
+                            lambda _item: "Restic: available in PATH" if restic_on_path()
+                            else "Warning: Restic not in PATH",
+                            lambda: None,
+                        ),
+                        pystray.MenuItem("Install Restic", self._gui_install_restic),
                         pystray.MenuItem("Open web interface", lambda: os_open_url(self.webui_url)),
                         pystray.MenuItem("Open prestic folder", lambda: os_open_url(PROG_HOME)),
                         pystray.MenuItem("Reload config", lambda: self.load_config()),
@@ -2407,7 +2443,12 @@ class ServiceHandler(BaseHandler):
                     ),
                 )
                 self.set_status(self.status)
-                self.gui.run()
+                def gui_ready(icon):
+                    icon.visible = True
+                    if not restic_on_path():
+                        self.notify("Restic is not in PATH. Use Install Restic to install it.", "Restic")
+
+                self.gui.run(setup=gui_ready)
             except Exception as e:
                 logging.warning("pystray (gui) couldn't be initialized...")
                 logging.warning(f"proc_gui error: {type(e).__name__} '{e}'")
@@ -2955,6 +2996,7 @@ def main(argv=None):
         help="validate configuration without creating state or starting Restic",
     )
     parser.add_argument("--tui", action="store_true", help="show interactive task status")
+    parser.add_argument("--install-restic", action="store_true", help="install Restic into the data directory")
     parser.add_argument(
         "--tui-theme",
         choices=("auto", "dark", "light", "high-contrast", "mono"),
@@ -2976,9 +3018,13 @@ def main(argv=None):
     ):
         parser.error("--tui cannot be combined with another mode or a Restic command")
     if args.check_config and (
-        args.status or args.status_json or args.service or args.keyring or args.tui or args.command
+        args.status or args.status_json or args.service or args.keyring or args.tui or args.command or args.install_restic
     ):
         parser.error("--check-config cannot be combined with another mode or a Restic command")
+    if args.install_restic and (
+        args.status or args.status_json or args.service or args.keyring or args.tui or args.command
+    ):
+        parser.error("--install-restic cannot be combined with another mode or a Restic command")
 
     selected_prog_home = Path(args.data_dir).expanduser() if args.data_dir else PROG_HOME
     if not selected_prog_home.is_absolute():
@@ -2987,10 +3033,20 @@ def main(argv=None):
     PROG_HOME = selected_prog_home
 
     logging.basicConfig(format="[%(levelname)s] %(message)s", level=logging.INFO)
+    if not restic_on_path():
+        logging.warning("Restic is not in PATH; use --install-restic or configure executable")
 
     previous_sigterm_handler = None
     handler = None
     try:
+        if args.install_restic:
+            try:
+                path, version = install_restic(PROG_HOME)
+            except ResticInstallError as error:
+                logging.error("%s", error)
+                return 1
+            print(f"Restic {version} installed at {path}")
+            return 0
         if args.check_config:
             config_file = Path(args.config).expanduser() if args.config else Path(PROG_HOME, "config.ini")
             if not config_file.is_file():

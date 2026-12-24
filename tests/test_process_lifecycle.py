@@ -743,7 +743,11 @@ class ProcessLifecycleTests(unittest.TestCase):
             def update_menu(self):
                 pass
 
-            def run(self):
+            def run(self, setup=None):
+                if setup:
+                    setup(self)
+                next(item for item in self.menu.items
+                     if isinstance(item, FakeItem) and item.text == "Install Restic").action()
                 tasks_menu = self.menu.items[0].action
                 task_item = next(iter(tasks_menu.items[0]()))
                 actions = {
@@ -768,8 +772,12 @@ class ProcessLifecycleTests(unittest.TestCase):
                 "prestic.prestic.Thread"
             ), patch.object(
                 handler, "_gui_task_action", wraps=handler._gui_task_action
-            ) as action:
+            ) as action, patch.object(handler, "_gui_install_restic") as install, patch.object(
+                handler, "notify"
+            ) as notify, patch("prestic.prestic.restic_on_path", return_value=False):
                 handler.run(None)
+            install.assert_called_once()
+            notify.assert_any_call("Restic is not in PATH. Use Install Restic to install it.", "Restic")
             self.assertEqual(
                 [args[1] for args, _ in action.call_args_list], ["unlock", "stop"]
             )
