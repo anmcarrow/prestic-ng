@@ -199,7 +199,7 @@ def publish(event, number, sha, actions):
     pr = api(f"/repos/{repo}/pulls/{number}")
     if sha != run["head_sha"] or not eligible(event, pr):
         raise ValueError("PR changed or is no longer eligible")
-    marker = f"<!-- prestic-ci-triage:{int(run['id'])}:{int(run['run_attempt'])} -->"
+    marker = f"<!-- prestic-ci-triage:{int(run['id'])} -->"
     comments = github_pages(f"/repos/{repo}/issues/{number}/comments")
     if any(c.get("user", {}).get("login") == "github-actions[bot]" and marker in c.get("body", "") for c in comments):
         return False

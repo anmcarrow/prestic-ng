@@ -96,9 +96,9 @@ class CITriageTests(unittest.TestCase):
             with patch.object(triage, "github_pages", return_value=[]):
                 self.assertTrue(triage.publish(self.event, 7, self.sha, actions))
             body = request.call_args.kwargs["data"]["body"]
-            self.assertIn("<!-- prestic-ci-triage:123:1 -->", body)
+            self.assertIn("<!-- prestic-ci-triage:123 -->", body)
             self.assertIn(triage.ACTIONS["tests"], body)
-        comment = {"user": {"login": "github-actions[bot]"}, "body": "<!-- prestic-ci-triage:123:1 -->"}
+        comment = {"user": {"login": "github-actions[bot]"}, "body": "<!-- prestic-ci-triage:123 -->"}
         with patch.object(triage, "api", return_value=self.pr) as request:
             with patch.object(triage, "github_pages", return_value=[comment]):
                 self.assertFalse(triage.publish(self.event, 7, self.sha, actions))
