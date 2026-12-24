@@ -8,12 +8,13 @@ import unittest
 import urllib.request
 import zipfile
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from prestic.prestic import Profile, main
 from prestic.restic_install import (
     ResticInstallError,
     _platform_asset,
+    _latest_tag,
     _ReleaseRedirect,
     _unpack,
     install_restic,
@@ -23,18 +24,15 @@ from prestic.restic_install import (
 
 class ResticInstallTests(unittest.TestCase):
     def release_downloads(self, archive, asset="restic_1.2.3_linux_amd64.bz2", checksum=None):
-        release = json.dumps({
-            "tag_name": "v1.2.3",
-            "assets": [{"name": asset}, {"name": "SHA256SUMS"}],
-        }).encode()
         checksum = checksum or hashlib.sha256(archive).hexdigest()
         sums = f"{checksum}  {asset}\n".encode()
-        return [release, sums, archive]
+        return [sums, archive]
 
     def test_installs_verified_release_and_uses_it_when_path_is_missing(self):
         archive = bz2.compress(b"test executable")
         with tempfile.TemporaryDirectory() as temporary, patch(
             "prestic.restic_install._platform_asset", return_value=("linux", "amd64")
+        ), patch("prestic.restic_install._latest_tag", return_value="v1.2.3"
         ), patch("prestic.restic_install._download", side_effect=self.release_downloads(archive)), patch(
             "prestic.prestic.PROG_HOME", Path(temporary)
         ), patch("prestic.prestic.shutil.which", return_value=None):
@@ -54,6 +52,7 @@ class ResticInstallTests(unittest.TestCase):
         archive = bz2.compress(b"replacement")
         with tempfile.TemporaryDirectory() as temporary, patch(
             "prestic.restic_install._platform_asset", return_value=("linux", "amd64")
+        ), patch("prestic.restic_install._latest_tag", return_value="v1.2.3"
         ), patch("prestic.restic_install._download", side_effect=self.release_downloads(
             archive, checksum="0" * 64
         )):
@@ -69,6 +68,7 @@ class ResticInstallTests(unittest.TestCase):
         archive = bz2.compress(b"test executable")
         with tempfile.TemporaryDirectory() as temporary, patch(
             "prestic.restic_install._platform_asset", return_value=("linux", "amd64")
+        ), patch("prestic.restic_install._latest_tag", return_value="v1.2.3"
         ), patch("prestic.restic_install._download", side_effect=self.release_downloads(archive)):
             directory = Path(temporary, "bin")
             directory.mkdir()
@@ -82,11 +82,29 @@ class ResticInstallTests(unittest.TestCase):
         with self.assertRaisesRegex(ResticInstallError, "Untrusted"):
             _ReleaseRedirect().redirect_request(request, None, 302, "", {}, "https://example.com/file")
 
+    def test_latest_release_redirect_requires_official_stable_tag(self):
+        response = Mock()
+        opener = Mock()
+        opener.open.return_value.__enter__ = Mock(return_value=response)
+        opener.open.return_value.__exit__ = Mock(return_value=False)
+        with patch("prestic.restic_install.urllib.request.build_opener", return_value=opener):
+            response.geturl.return_value = "https://github.com/restic/restic/releases/tag/v1.2.3"
+            self.assertEqual(_latest_tag(), "v1.2.3")
+            for url in (
+                "https://github.com/other/repo/releases/tag/v1.2.3",
+                "https://github.com/restic/restic/releases/tag/v1.2.3-rc1",
+                "https://example.com/restic/restic/releases/tag/v1.2.3",
+            ):
+                response.geturl.return_value = url
+                with self.assertRaises(ResticInstallError):
+                    _latest_tag()
+
     def test_unavailable_platform_release_fails_before_download(self):
-        release = json.dumps({"tag_name": "v1.2.3", "assets": []}).encode()
         with tempfile.TemporaryDirectory() as temporary, patch(
             "prestic.restic_install._platform_asset", return_value=("freebsd", "arm64")
-        ), patch("prestic.restic_install._download", return_value=release) as download:
+        ), patch("prestic.restic_install._latest_tag", return_value="v1.2.3"), patch(
+            "prestic.restic_install._download", return_value=b""
+        ) as download:
             with self.assertRaisesRegex(ResticInstallError, "No official Restic release"):
                 install_restic(temporary)
             self.assertEqual(download.call_count, 1)

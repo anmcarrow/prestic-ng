@@ -3,7 +3,6 @@
 import bz2
 import hashlib
 import io
-import json
 import os
 import platform
 import re
@@ -12,6 +11,7 @@ import stat
 import sys
 import tempfile
 import urllib.request
+import urllib.error
 import zipfile
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -19,10 +19,10 @@ from urllib.parse import urlsplit
 
 _MAX_DOWNLOAD = 128 * 1024 * 1024
 _MAX_BINARY = 256 * 1024 * 1024
-_RELEASE_API = "https://api.github.com/repos/restic/restic/releases/latest"
+_RELEASE_LATEST = "https://github.com/restic/restic/releases/latest"
 _DOWNLOAD_BASE = "https://github.com/restic/restic/releases/download"
 _HOSTS = {
-    "api.github.com", "github.com", "release-assets.githubusercontent.com",
+    "github.com", "release-assets.githubusercontent.com",
     "objects.githubusercontent.com", "github-releases.githubusercontent.com",
 }
 
@@ -47,6 +47,18 @@ def _download(url, limit):
     if len(content) > limit:
         raise ResticInstallError("Release download exceeds size limit")
     return content
+
+
+def _latest_tag():
+    request = urllib.request.Request(
+        _RELEASE_LATEST, headers={"User-Agent": "prestic-ng"}, method="HEAD"
+    )
+    with urllib.request.build_opener(_ReleaseRedirect()).open(request, timeout=30) as response:
+        result = urlsplit(response.geturl())
+    match = re.fullmatch(r"/restic/restic/releases/tag/(v\d+\.\d+\.\d+)", result.path)
+    if result.scheme != "https" or result.hostname != "github.com" or not match:
+        raise ResticInstallError("Invalid Restic release version")
+    return match.group(1)
 
 
 def _platform_asset(system=None, machine=None):
@@ -100,16 +112,10 @@ def _unpack(data, asset, os_name):
 def install_restic(data_dir):
     os_name, arch = _platform_asset()
     try:
-        release = json.loads(_download(_RELEASE_API, 1024 * 1024))
-        tag = release["tag_name"]
-        if not isinstance(tag, str) or not re.fullmatch(r"v\d+\.\d+\.\d+", tag):
-            raise ResticInstallError("Invalid Restic release version")
+        tag = _latest_tag()
         version = tag[1:]
         extension = "zip" if os_name == "windows" else "bz2"
         asset = f"restic_{version}_{os_name}_{arch}.{extension}"
-        names = {item["name"] for item in release["assets"]}
-        if asset not in names or "SHA256SUMS" not in names:
-            raise ResticInstallError(f"No official Restic release for {os_name}/{arch}")
         base = f"{_DOWNLOAD_BASE}/{tag}"
         sums = _download(f"{base}/SHA256SUMS", 1024 * 1024).decode("ascii")
         matches = [
@@ -118,8 +124,10 @@ def install_restic(data_dir):
             if (match := re.fullmatch(r"([0-9a-fA-F]{64}) [ *](.+)", line))
             and match.group(2) == asset
         ]
+        if not matches:
+            raise ResticInstallError(f"No official Restic release for {os_name}/{arch}")
         if len(matches) != 1:
-            raise ResticInstallError("Missing or ambiguous Restic checksum")
+            raise ResticInstallError("Ambiguous Restic checksum")
         archive = _download(f"{base}/{asset}", _MAX_DOWNLOAD)
         if hashlib.sha256(archive).hexdigest() != matches[0]:
             raise ResticInstallError("Restic checksum verification failed")
@@ -151,5 +159,7 @@ def install_restic(data_dir):
         return destination, tag
     except ResticInstallError:
         raise
+    except urllib.error.HTTPError as error:
+        raise ResticInstallError(f"Restic release server returned HTTP {error.code}") from error
     except (OSError, ValueError, KeyError, TypeError) as error:
         raise ResticInstallError(f"Restic installation failed ({type(error).__name__})") from error
