@@ -131,11 +131,19 @@ def write_outputs(**values):
 def gather(event):
     repo = event["repository"]["full_name"]
     run = event["workflow_run"]
-    if run.get("event") != "pull_request" or run.get("conclusion") != "failure" or run.get("name") not in WORKFLOWS:
+    if run.get("event") != "pull_request":
+        print("gather: eligible=false; reason=not_pull_request")
+        return None
+    if run.get("conclusion") != "failure":
+        print("gather: eligible=false; reason=not_failed")
+        return None
+    if run.get("name") not in WORKFLOWS:
+        print("gather: eligible=false; reason=workflow_not_eligible")
         return None
     prs = github_pages(f"/repos/{repo}/pulls?{urllib.parse.urlencode({'state': 'open'})}")
     matches = [pr for pr in prs if eligible(event, pr)]
     if len(matches) != 1:
+        print(f"gather: eligible=false; reason=no_eligible_pr; matches={len(matches)}")
         return None
     jobs = github_pages(f"/repos/{repo}/actions/runs/{int(run['id'])}/jobs?filter=latest", "jobs")
     return {
