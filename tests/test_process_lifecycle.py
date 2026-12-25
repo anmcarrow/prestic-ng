@@ -1,6 +1,8 @@
 import json
 import os
+import shutil
 import signal
+import subprocess
 import sys
 import tempfile
 import time
@@ -127,28 +129,74 @@ class ProcessLifecycleTests(unittest.TestCase):
             "prestic.prestic.PROG_HOME", Path(temporary)
         ):
             handler.run_task(task, action="maintenance-check")
-            handler.run_task(task, action="maintenance-prune")
+            handler.run_task(task, action="maintenance-preview")
             state = handler.state["backup"]
             self.assertEqual(state["maintenance_check_status"], "success")
-            self.assertEqual(state["maintenance_prune_status"], "success")
+            self.assertEqual(state["maintenance_preview_status"], "success")
             self.assertTrue(Path(temporary, "logs", state["maintenance_check_log_file"]).is_file())
-            self.assertTrue(Path(temporary, "logs", state["maintenance_prune_log_file"]).is_file())
+            self.assertTrue(Path(temporary, "logs", state["maintenance_preview_log_file"]).is_file())
             self.assertEqual(state["last_run_status"], "success")
             self.assertEqual(state["last_successful_backup"], "123")
             self.assertEqual(state["run_history"], "[]")
         self.assertIs(task.next_run, sentinel)
         self.assertEqual(task.run.call_args_list[0].args[0], ["check"])
-        self.assertEqual(task.run.call_args_list[1].args[0], ["forget", "--keep-last", "1", "--prune"])
+        self.assertEqual(task.run.call_args_list[1].args[0], ["forget", "--keep-last", "1", "--dry-run"])
         self.assertTrue(all(not call.kwargs["update_schedule"] for call in task.run.call_args_list))
 
-    def test_maintenance_prune_without_policy_never_runs_restic(self):
+    def test_preview_without_policy_and_prune_never_run_restic(self):
         handler = self.make_handler()
         handler._task_cancel_event = Event()
         task = self.make_task(**{"repository": "/repo"})
         task.run = Mock()
         with self.assertRaises(ValueError):
+            handler.run_task(task, action="maintenance-preview")
+        task["retention-policy"] = "--keep-last 1"
+        with self.assertRaises(ValueError):
             handler.run_task(task, action="maintenance-prune")
         task.run.assert_not_called()
+
+    @unittest.skipUnless(shutil.which("restic"), "restic is not installed")
+    def test_real_preview_preserves_snapshots_from_multiple_groups(self):
+        restic = shutil.which("restic")
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "source"
+            source.mkdir()
+            (source / "file").write_text("synthetic", encoding="utf-8")
+            env = {
+                "PATH": os.environ.get("PATH", os.defpath),
+                "HOME": temporary,
+                "RESTIC_REPOSITORY": str(root / "repo"),
+                "RESTIC_PASSWORD": "synthetic-test-password",
+                "RESTIC_CACHE_DIR": str(root / "cache"),
+            }
+
+            def invoke(*args):
+                return subprocess.run(
+                    [restic, *args], env=env, check=True, capture_output=True, text=True,
+                ).stdout
+
+            invoke("init")
+            for host in ("synthetic-a", "synthetic-b"):
+                for day in ("01", "02"):
+                    invoke("backup", str(source), "--host", host, "--time", f"2025-01-{day} 12:00:00")
+            before = {item["id"] for item in json.loads(invoke("snapshots", "--json"))}
+            handler = self.make_handler()
+            handler._task_cancel_event = Event()
+            task = self.make_task(**{
+                "repository": str(root / "repo"),
+                "password": "synthetic-test-password",
+                "retention-policy": "--keep-last 1",
+            })
+            with patch.dict(os.environ, env, clear=True), patch("prestic.prestic.PROG_HOME", root / "state"):
+                handler.run_task(task, action="maintenance-preview")
+            state = handler.state["backup"]
+            self.assertEqual(state["maintenance_preview_status"], "success")
+            log = (root / "state" / "logs" / state["maintenance_preview_log_file"]).read_text()
+            self.assertIn("remove", log.lower())
+            after = {item["id"] for item in json.loads(invoke("snapshots", "--json"))}
+            self.assertEqual(len(before), 4)
+            self.assertEqual(before, after)
 
     def test_journal_rotation_runs_after_failed_backup_and_unlock(self):
         with tempfile.TemporaryDirectory() as temporary, patch(
@@ -512,6 +560,7 @@ class ProcessLifecycleTests(unittest.TestCase):
                 return read_task_control_result(status_path, request_id)
 
             self.assertFalse(submit("maintenance-prune")["success"])
+            self.assertFalse(submit("maintenance-preview")["success"])
             self.assertFalse(submit("maintenance-check", "0" * 64)["success"])
             fingerprint = _maintenance_fingerprint(backup, "maintenance-check")
             backup["repository"] = "/other"
@@ -522,8 +571,9 @@ class ProcessLifecycleTests(unittest.TestCase):
             handler._pending_manual_tasks.clear()
             handler._pending_manual_guards.clear()
             backup["retention-policy"] = "--keep-daily 7"
-            self.assertTrue(submit("maintenance-prune")["success"])
-            self.assertEqual(handler._next_manual_task(), (backup, "maintenance-prune"))
+            self.assertFalse(submit("maintenance-prune")["success"])
+            self.assertTrue(submit("maintenance-preview")["success"])
+            self.assertEqual(handler._next_manual_task(), (backup, "maintenance-preview"))
             backup["retention-policy"] = "--keep-last 1"
             self.assertIsNone(handler._next_manual_task())
 

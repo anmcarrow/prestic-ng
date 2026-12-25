@@ -235,7 +235,7 @@ def _task_rows(tasks, state, now=None):
         status["unlock_status"] = state.get(task.name, "unlock_status", fallback="")
         status["unlock_exit_code"] = state.get(task.name, "unlock_exit_code", fallback="")
         status["unlock_log_file"] = state.get(task.name, "unlock_log_file", fallback="")
-        for operation in ("maintenance_check", "maintenance_prune"):
+        for operation in ("maintenance_check", "maintenance_prune", "maintenance_preview"):
             for field in ("status", "exit_code", "log_file"):
                 key = f"{operation}_{field}"
                 status[key] = state.get(task.name, key, fallback="")
@@ -255,6 +255,7 @@ def _summary_fragments(rows):
         status["activity"] == "running"
         or status.get("maintenance_check_status") == "running"
         or status.get("maintenance_prune_status") == "running"
+        or status.get("maintenance_preview_status") == "running"
         for _, status in rows
     )
     failed = sum(
@@ -276,7 +277,7 @@ def _summary_fragments(rows):
     ]
 
 
-_MAINTENANCE_ACTIONS = ("maintenance-check", "maintenance-prune")
+_MAINTENANCE_ACTIONS = ("maintenance-check", "maintenance-prune", "maintenance-preview")
 
 
 def _history_entries(config, task, status):
@@ -407,7 +408,7 @@ def _detail_fragments(row, log_tail=None, *, service_status=None, readiness=None
                 ("", "\n"), ("class:muted", "Unlock log: "),
                 ("", _clean_text(status["unlock_log_file"])),
             ])
-    for operation, label in (("maintenance_check", "Last check"), ("maintenance_prune", "Last prune")):
+    for operation, label in (("maintenance_check", "Last check"), ("maintenance_prune", "Last prune"), ("maintenance_preview", "Last preview")):
         result = status.get(f"{operation}_status")
         if result:
             style = "class:status.running" if result == "running" else _result_style(result)
@@ -524,7 +525,6 @@ def run_tui(tasks, status_path, initial_state=None, theme="auto", refresh_interv
         "action_message": None,
         "overlay": None,
         "overlay_index": 0,
-        "confirm_prune": False,
         "overlay_log_file": None,
         "log_origin": None,
         "maintenance_tail_source": None,
@@ -717,11 +717,7 @@ def run_tui(tasks, status_path, initial_state=None, theme="auto", refresh_interv
                 text = f"{state['action_message']}  |  {text}"
             return [("class:muted", text)]
         if state["overlay"] == "maintenance":
-            text = (
-                "Confirm snapshot deletion and prune: y yes  n/Esc cancel"
-                if state["confirm_prune"]
-                else "Up/Down select  Enter run  l log  s stop  Esc close"
-            )
+            text = "Up/Down select  Enter run  l log  s stop  Esc close"
             if state["action_message"]:
                 text = f"{state['action_message']}  |  {text}"
             return [("class:muted", text)]
@@ -801,8 +797,14 @@ def run_tui(tasks, status_path, initial_state=None, theme="auto", refresh_interv
         lines = [("class:muted", f"Target: {_clean_text(task.name)} (configured repository)\n\n")]
         for index, action in enumerate(_MAINTENANCE_ACTIONS):
             marker = "> " if index == state["overlay_index"] else "  "
-            label = "CHECK" if action == "maintenance-check" else "FORGET --PRUNE (deletes snapshots)"
-            if action == "maintenance-prune" and not task["retention-policy"]:
+            label = {
+                "maintenance-check": "CHECK",
+                "maintenance-prune": "FORGET --PRUNE (deletes snapshots)",
+                "maintenance-preview": "FORGET --DRY-RUN (preview only)",
+            }[action]
+            if action == "maintenance-prune":
+                label += " - disabled until snapshot groups are supported"
+            elif action == "maintenance-preview" and not task["retention-policy"]:
                 label += " - disabled"
             key = action.replace("-", "_")
             result = status.get(f"{key}_status") or "never"
@@ -815,7 +817,7 @@ def run_tui(tasks, status_path, initial_state=None, theme="auto", refresh_interv
         lines.extend([("", "\n"), ("class:muted", "Retention policy:\n")])
         policy = task["retention-policy"]
         if not policy:
-            lines.append(("class:status.warning", "  not configured (prune disabled)"))
+            lines.append(("class:status.warning", "  not configured (prune and preview disabled)"))
         else:
             for flag, value in zip(policy[::2], policy[1::2]):
                 lines.append(("", f"  {_clean_text(flag)} {_clean_text(value)}\n"))
@@ -1107,7 +1109,6 @@ def run_tui(tasks, status_path, initial_state=None, theme="auto", refresh_interv
 
     def close_overlay(event):
         state["overlay"] = None
-        state["confirm_prune"] = False
         event.app.layout.focus(list_window)
         event.app.invalidate()
 
@@ -1126,7 +1127,6 @@ def run_tui(tasks, status_path, initial_state=None, theme="auto", refresh_interv
             return
         state["overlay"] = "history" if event.key_sequence[-1].key == "h" else "maintenance"
         state["overlay_index"] = 0
-        state["confirm_prune"] = False
         state["action_message"] = None
         event.app.layout.focus(overlay_window)
         if state["overlay"] == "maintenance":
@@ -1136,14 +1136,10 @@ def run_tui(tasks, status_path, initial_state=None, theme="auto", refresh_interv
     @key_bindings.add("escape", filter=Condition(lambda: bool(state["overlay"])))
     @key_bindings.add("q", filter=Condition(lambda: bool(state["overlay"])))
     def _(event):
-        if state["confirm_prune"]:
-            state["confirm_prune"] = False
-            event.app.invalidate()
-        else:
-            close_overlay(event)
+        close_overlay(event)
 
-    @key_bindings.add("up", filter=Condition(lambda: state["overlay"] in {"history", "maintenance"} and not state["confirm_prune"]))
-    @key_bindings.add("down", filter=Condition(lambda: state["overlay"] in {"history", "maintenance"} and not state["confirm_prune"]))
+    @key_bindings.add("up", filter=Condition(lambda: state["overlay"] in {"history", "maintenance"}))
+    @key_bindings.add("down", filter=Condition(lambda: state["overlay"] in {"history", "maintenance"}))
     def _(event):
         row = selected_row()
         if row is None:
@@ -1165,35 +1161,19 @@ def run_tui(tasks, status_path, initial_state=None, theme="auto", refresh_interv
             return
         task, _ = row
         action = _MAINTENANCE_ACTIONS[state["overlay_index"]]
-        if _service_status(state["status_config"]) != "running":
+        if action == "maintenance-prune":
+            state["action_message"] = "Pruning is disabled until an explicit snapshot group is supported"
+        elif _service_status(state["status_config"]) != "running":
             state["action_message"] = "Service is not running"
-        elif action == "maintenance-prune" and not task["retention-policy"]:
-            state["action_message"] = "Set retention-policy before pruning"
+        elif action == "maintenance-preview" and not task["retention-policy"]:
+            state["action_message"] = "Set retention-policy before applying retention"
         else:
             request_selected_action(action, task)
-        state["confirm_prune"] = False
         event.app.invalidate()
 
-    @key_bindings.add("enter", filter=Condition(lambda: state["overlay"] == "maintenance" and not state["confirm_prune"]))
+    @key_bindings.add("enter", filter=Condition(lambda: state["overlay"] == "maintenance"))
     def _(event):
-        row = selected_row()
-        if row:
-            if _MAINTENANCE_ACTIONS[state["overlay_index"]] == "maintenance-prune":
-                if not row[0]["retention-policy"]:
-                    state["action_message"] = "Set retention-policy before pruning"
-                    event.app.invalidate()
-                    return
-                size = app.output.get_size()
-                policy = row[0]["retention-policy"]
-                width = max(len(flag) + len(value) + 5 for flag, value in zip(policy[::2], policy[1::2]))
-                if size.rows < 14 + len(policy) // 2 or getattr(size, "columns", 80) < width:
-                    state["action_message"] = "Enlarge terminal to view retention policy before pruning"
-                    event.app.invalidate()
-                    return
-                state["confirm_prune"] = True
-                event.app.invalidate()
-            else:
-                run_maintenance(event)
+        run_maintenance(event)
 
     @key_bindings.add("enter", filter=Condition(lambda: state["overlay"] == "history"))
     def _(event):
@@ -1214,16 +1194,7 @@ def run_tui(tasks, status_path, initial_state=None, theme="auto", refresh_interv
         event.app.layout.focus(log_window)
         event.app.invalidate()
 
-    @key_bindings.add("y", filter=Condition(lambda: state["overlay"] == "maintenance" and state["confirm_prune"]))
-    def _(event):
-        run_maintenance(event)
-
-    @key_bindings.add("n", filter=Condition(lambda: state["overlay"] == "maintenance" and state["confirm_prune"]))
-    def _(event):
-        state["confirm_prune"] = False
-        event.app.invalidate()
-
-    @key_bindings.add("l", filter=Condition(lambda: state["overlay"] == "maintenance" and not state["confirm_prune"]))
+    @key_bindings.add("l", filter=Condition(lambda: state["overlay"] == "maintenance"))
     def _(event):
         row = selected_row()
         if row is None:
@@ -1242,7 +1213,7 @@ def run_tui(tasks, status_path, initial_state=None, theme="auto", refresh_interv
         event.app.layout.focus(log_window)
         event.app.invalidate()
 
-    @key_bindings.add("s", filter=Condition(lambda: state["overlay"] == "maintenance" and not state["confirm_prune"]))
+    @key_bindings.add("s", filter=Condition(lambda: state["overlay"] == "maintenance"))
     def _(event):
         request_selected_action("stop")
 

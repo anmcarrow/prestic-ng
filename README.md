@@ -272,18 +272,20 @@ source check is not a guarantee that a backup will succeed.
 
 Press `h` for the selected task's run history and Enter to open a recorded
 run's log. Press `m` for maintenance of the selected profile's repository:
-`check` or `forget --prune`. Select an action and press Enter to queue it
+`check` or `forget --dry-run`. Select an action and press Enter to queue it
 through the service; `l` opens its latest log and `s` requests cancellation.
 The lower panel follows the latest output for the selected maintenance action.
 
-Pruning requires an explicit `retention-policy` in the selected profile, for
+The preview requires an explicit `retention-policy` in the selected profile, for
 example `retention-policy = --keep-daily 7 --keep-weekly 4 --keep-monthly 12`.
 Supported options are `--keep-last`, `--keep-hourly`, `--keep-daily`,
 `--keep-weekly`, `--keep-monthly`, and `--keep-yearly`, each with a positive
 integer. The policy is inherited like other profile settings. Without it,
-pruning is disabled. `forget --prune` removes snapshots according to Restic's
-grouping and the displayed policy, and requires confirmation. The service
-validates the target and policy before queuing and before execution; if they
+the preview is disabled. The preview includes all groups considered by Restic;
+it does not delete snapshots. The maintenance `forget --prune` action is
+temporarily disabled until explicit snapshot group restrictions are supported.
+This does not prevent separately configured Restic commands from deleting data.
+The service validates the target and policy before queuing and before execution; if they
 change while queued, the service drops the request and logs a warning.
 Maintenance has separate status and logs and does not change backup history
 or scheduling.

@@ -567,7 +567,7 @@ def _maintenance_fingerprint(task, action):
 def request_task_control(
     status_path, task_name, action, *, maintenance_fingerprint=None
 ):
-    if not isinstance(action, str) or action not in {"run", "stop", "unlock", "maintenance-check", "maintenance-prune"}:
+    if not isinstance(action, str) or action not in {"run", "stop", "unlock", "maintenance-check", "maintenance-prune", "maintenance-preview"}:
         raise ValueError(f"unsupported task action: {action}")
     if not isinstance(task_name, str) or not task_name:
         raise ValueError("task name must be a non-empty string")
@@ -1100,7 +1100,7 @@ class BaseHandler:
                         "unlock_exit_code": "",
                     })
                     interrupted_tasks = True
-                for operation in ("maintenance_check", "maintenance_prune"):
+                for operation in ("maintenance_check", "maintenance_prune", "maintenance_preview"):
                     if (
                         self.recover_interrupted_runs and not self.running
                         and section.get(f"{operation}_status", fallback="") == "running"
@@ -1292,7 +1292,7 @@ class ServiceHandler(BaseHandler):
             return True
 
     def _queue_manual_task(self, task, action="run", *, guard=None):
-        if action not in {"run", "unlock", "maintenance-check", "maintenance-prune"}:
+        if action not in {"run", "unlock", "maintenance-check", "maintenance-prune", "maintenance-preview"}:
             raise ValueError(f"unsupported queued action: {action}")
         with self._active_task_lock:
             if self._active_task_name == task.name:
@@ -1336,8 +1336,8 @@ class ServiceHandler(BaseHandler):
 
     def _maintenance_guard_matches(self, task, action, fingerprint):
         return bool(
-            task["repository"] and action in {"maintenance-check", "maintenance-prune"}
-            and (action != "maintenance-prune" or task["retention-policy"])
+            task["repository"] and action in {"maintenance-check", "maintenance-preview"}
+            and (action == "maintenance-check" or task["retention-policy"])
             and _maintenance_fingerprint(task, action) == fingerprint
         )
 
@@ -1437,7 +1437,9 @@ class ServiceHandler(BaseHandler):
                 success, message = False, "Unsupported task action"
             elif task is None:
                 success, message = False, "Task is not configured in this service"
-            elif action in {"maintenance-check", "maintenance-prune"}:
+            elif action == "maintenance-prune":
+                success, message = False, "Pruning is disabled until an explicit snapshot group is supported"
+            elif action in {"maintenance-check", "maintenance-preview"}:
                 guard = (action, request.get("maintenance_fingerprint"))
                 if not self._maintenance_guard_matches(task, *guard):
                     success, message = False, "Maintenance task or repository no longer matches"
@@ -1682,7 +1684,7 @@ class ServiceHandler(BaseHandler):
             ))
             patterns.append(re.compile(
                 re.escape(urllib.parse.quote(task.name, safe=""))
-                + r"-(?:unlock|maintenance_check|maintenance_prune)-[0-9a-f]{32}\.txt$"
+                + r"-(?:unlock|maintenance_check|maintenance_prune|maintenance_preview)-[0-9a-f]{32}\.txt$"
             ))
             other_names = {
                 name
@@ -1696,7 +1698,7 @@ class ServiceHandler(BaseHandler):
                 section = state[task.name]
                 if section.get("started", "0") not in {"", "0"}:
                     protected.add(section.get("log_file", "", raw=True))
-                for operation in ("unlock", "maintenance_check", "maintenance_prune"):
+                for operation in ("unlock", "maintenance_check", "maintenance_prune", "maintenance_preview"):
                     if section.get(f"{operation}_status", "") == "running":
                         protected.add(section.get(f"{operation}_log_file", "", raw=True))
             candidates = []
@@ -1869,7 +1871,7 @@ class ServiceHandler(BaseHandler):
         try:
             if action == "unlock":
                 self._run_unlock(task)
-            elif action in {"maintenance-check", "maintenance-prune"}:
+            elif action in {"maintenance-check", "maintenance-prune", "maintenance-preview"}:
                 self._run_maintenance(task, action)
             else:
                 self._run_task(task)
@@ -1880,6 +1882,7 @@ class ServiceHandler(BaseHandler):
                     "unlock": "unlock_log_file",
                     "maintenance-check": "maintenance_check_log_file",
                     "maintenance-prune": "maintenance_prune_log_file",
+                    "maintenance-preview": "maintenance_preview_log_file",
                 }.get(action, "log_file")
                 preserve = state[task.name].get(field, "", raw=True)
             self.prune_old_logs(task, preserve=preserve)
@@ -1901,11 +1904,14 @@ class ServiceHandler(BaseHandler):
         if action == "maintenance-check":
             self._run_repository_operation(task, "maintenance_check", ["check"])
         elif action == "maintenance-prune":
+            raise ValueError("Pruning is disabled until an explicit snapshot group is supported")
+        elif action == "maintenance-preview":
             policy = _retention_args(task["retention-policy"])
             if not policy:
-                raise ValueError("Cannot prune without a retention policy")
+                raise ValueError("Cannot apply retention without a retention policy")
             self._run_repository_operation(
-                task, "maintenance_prune", ["forget", *policy, "--prune"]
+                task, action.replace("-", "_"),
+                ["forget", *policy, "--dry-run"],
             )
         else:
             raise ValueError(f"unsupported maintenance action: {action}")

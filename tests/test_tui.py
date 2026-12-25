@@ -79,7 +79,7 @@ class TuiTests(unittest.TestCase):
             run_tui([], Path(temporary, "status.ini"), ConfigParser(), theme="dark")
             install.assert_called_once_with(Path(temporary))
 
-    def test_prune_confirmation_requires_room_to_show_policy_and_log(self):
+    def test_prune_is_disabled_even_with_retention_policy(self):
         test = self
         task = Profile("backup", {
             "repository": "/repo", "command": ["backup"],
@@ -102,7 +102,7 @@ class TuiTests(unittest.TestCase):
                                if item.keys == (key,) and item.filter()][-1]
                     binding.handler(SimpleNamespace(app=self, key_sequence=[SimpleNamespace(key=key)]))
                 footer = self.layout.container.children[2].content.children[-1].content.text()
-                test.assertIn("Enlarge terminal", "".join(text for _, text in footer))
+                test.assertIn("Pruning is disabled", "".join(text for _, text in footer))
                 test.assertFalse(any(item.keys == ("y",) and item.filter() for item in self.key_bindings.bindings))
                 request.assert_not_called()
 
@@ -193,7 +193,7 @@ class TuiTests(unittest.TestCase):
 
                 press("m")
                 text = "".join(fragment for _, fragment in self.layout.current_window.content.text())
-                test.assertIn("prune disabled", text)
+                test.assertIn("prune and preview disabled", text)
                 test.assertIn("[SUCCESS]", text)
                 frame = self.layout.container.children[2].content.children[2].content
                 log = frame.children[1].children[1].get_container().content.buffer
@@ -224,6 +224,11 @@ class TuiTests(unittest.TestCase):
                 press("l")
                 test.assertIn("check output", self.layout.current_window.content.buffer.text)
                 press("escape")
+                press("down")
+                press("c-m")
+                request.assert_not_called()
+                footer = self.layout.container.children[2].content.children[-1].content.text()
+                test.assertIn("Pruning is disabled", "".join(text for _, text in footer))
                 press("down")
                 press("c-m")
                 request.assert_not_called()
@@ -349,7 +354,7 @@ class TuiTests(unittest.TestCase):
         state["backup"]["run_history"] = "invalid"
         self.assertEqual(len(_history_entries(state, *row)), 1)
 
-    def test_history_and_maintenance_windows_require_prune_confirmation(self):
+    def test_history_and_maintenance_windows_support_preview_and_block_prune(self):
         test = self
         backup = Profile("backup", {
             "repository": "/repo", "command": ["backup"],
@@ -388,6 +393,7 @@ class TuiTests(unittest.TestCase):
                 content = "".join(text for _, text in self.layout.current_window.content.text())
                 test.assertIn("CHECK", content)
                 test.assertIn("FORGET --PRUNE", content)
+                test.assertIn("FORGET --DRY-RUN", content)
                 test.assertIn("--keep-daily 7", content)
                 frame = self.layout.container.children[2].content.children[2].content
                 log = frame.children[1].children[1].get_container().content.buffer
@@ -401,13 +407,11 @@ class TuiTests(unittest.TestCase):
                 press("down")
                 press("c-m")
                 request.assert_not_called()
-                press("n")
-                request.assert_not_called()
+                press("down")
                 press("c-m")
-                press("y")
                 request.assert_called_once_with(
-                    status_path, "backup", "maintenance-prune",
-                    maintenance_fingerprint=_maintenance_fingerprint(backup, "maintenance-prune"),
+                    status_path, "backup", "maintenance-preview",
+                    maintenance_fingerprint=_maintenance_fingerprint(backup, "maintenance-preview"),
                 )
                 press("escape")
                 request.reset_mock()
