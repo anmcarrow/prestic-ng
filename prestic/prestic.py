@@ -442,7 +442,7 @@ class Profile:
             self.validate_sources()
         env, args = self.get_command(cmd_args)
 
-        p_args = {"args": args, "env": {**os.environ, **env}, "stdout": stdout, "stderr": stderr}
+        p_args = {"args": args, "env": os.environ.copy(), "stdout": stdout, "stderr": stderr}
 
         if text_output:
             p_args["universal_newlines"] = True
