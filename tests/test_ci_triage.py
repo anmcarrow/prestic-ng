@@ -1,6 +1,8 @@
 import importlib.util
 import json
 import unittest
+import tempfile
+import os
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -131,6 +133,31 @@ class CITriageTests(unittest.TestCase):
             with self.subTest(actions=actions), self.assertRaises(ValueError):
                 triage.validate_actions(actions)
         self.assertEqual(triage.validate_actions(["tests"]), ["inspect_logs", "tests"])
+
+    def test_source_patch_allowlist_and_application(self):
+        valid = {
+            "summary": "Fix source state",
+            "files": [{"path": "prestic/prestic.py", "content": "print('fixed')\n"}],
+        }
+        self.assertEqual(triage.validate_source_patch(valid), valid)
+        for invalid in (
+            {"summary": "Bad", "files": [{"path": ".github/workflows/ci.yml", "content": "x"}]},
+            {"summary": "Bad", "files": [{"path": "../prestic/prestic.py", "content": "x"}]},
+            {"summary": "Bad", "files": [{"path": "prestic/other.txt", "content": "x"}]},
+        ):
+            with self.subTest(path=invalid["files"][0]["path"]), self.assertRaises(ValueError):
+                triage.validate_source_patch(invalid)
+        with tempfile.TemporaryDirectory() as directory:
+            previous = os.getcwd()
+            os.chdir(directory)
+            try:
+                path = Path("patch.json")
+                path.write_text(json.dumps(valid), encoding="utf-8")
+                applied = triage.apply_source_patch(path)
+                self.assertEqual(applied, valid)
+                self.assertEqual(Path("prestic/prestic.py").read_text(encoding="utf-8"), "print('fixed')\n")
+            finally:
+                os.chdir(previous)
 
     def test_graph_uses_only_validated_metadata(self):
         try:
