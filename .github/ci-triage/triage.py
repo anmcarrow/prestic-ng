@@ -2,6 +2,8 @@ import json
 import os
 import re
 import sys
+import queue
+import threading
 import urllib.parse
 import urllib.request
 from typing import Literal, TypedDict
@@ -156,6 +158,26 @@ class GraphState(TypedDict):
     actions: list[str]
 
 
+def invoke_with_timeout(call, timeout_seconds):
+    result = queue.Queue(maxsize=1)
+
+    def run():
+        try:
+            result.put((True, call()))
+        except BaseException as error:
+            result.put((False, error))
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    try:
+        success, value = result.get(timeout=timeout_seconds)
+    except queue.Empty:
+        raise TimeoutError("OpenRouter advice timed out")
+    if success:
+        return value
+    raise value
+
+
 def advise(metadata, model=None):
     from langgraph.graph import END, START, StateGraph
     from pydantic import BaseModel
@@ -183,11 +205,14 @@ def advise(metadata, model=None):
 
     def select_actions(state):
         data = validate_metadata(state["metadata"])
-        response = model.with_structured_output(Advice, method="json_schema").invoke([
-            ("system", "Choose up to three relevant next steps. Only job stage categories are known; "
-             "do not infer the root cause. Always include inspect_logs."),
-            ("human", json.dumps(data, sort_keys=True)),
-        ])
+        response = invoke_with_timeout(
+            lambda: model.with_structured_output(Advice, method="json_schema").invoke([
+                ("system", "Choose up to three relevant next steps. Only job stage categories are known; "
+                 "do not infer the root cause. Always include inspect_logs."),
+                ("human", json.dumps(data, sort_keys=True)),
+            ]),
+            timeout_seconds=25,
+        )
         return {"actions": validate_actions(response.actions)}
 
     graph = StateGraph(GraphState)
@@ -249,7 +274,11 @@ def main():
         if result is None:
             print("direct: eligible=false")
             return 0
-        actions = advise(result["metadata"])
+        try:
+            actions = advise(result["metadata"])
+        except TimeoutError:
+            actions = ["inspect_logs", "environment"]
+            print("direct: OpenRouter timed out; publishing bounded fallback")
         publish(event, result["number"], result["sha"], actions)
     elif command == "gather":
         with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as stream:
