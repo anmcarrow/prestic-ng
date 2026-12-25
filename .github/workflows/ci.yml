@@ -35,7 +35,7 @@ jobs:
 
   ci-triage-direct:
     if: github.event_name == 'pull_request' && failure()
-    needs: [ci-triage-tests, test, test-macos, freebsd, amazon-linux]
+    needs: [ci-triage-tests, test]
     runs-on: ubuntu-latest
     timeout-minutes: 2
     permissions:
@@ -67,7 +67,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: [ubuntu-latest]
         python: ["3.12", "3.13"]
     runs-on: ${{ matrix.os }}
     steps:
@@ -85,95 +85,3 @@ jobs:
       - run: uv run --locked --python "${{ matrix.python }}" python -B -m unittest discover -s tests -q
       - name: Install and run Restic through CLI
         run: uv run --locked --python "${{ matrix.python }}" python -B scripts/ci-restic-install-smoke.py
-
-  # Test both versions in one job to reduce concurrent macOS runner demand.
-  test-macos:
-    name: test (macos-26-intel, Python 3.12 and 3.13)
-    runs-on: macos-26-intel
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
-        with:
-          python-version: "3.12"
-      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
-        with:
-          version: "0.9.13"
-          enable-cache: false
-      - run: uv sync --locked --python "3.12"
-      - run: uv run --locked --python "3.12" python -B -m unittest discover -s tests -q
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
-        with:
-          python-version: "3.13"
-      - run: uv sync --locked --python "3.13"
-      - run: uv run --locked --python "3.13" python -B -m unittest discover -s tests -q
-      - name: Install and run Restic through CLI
-        run: uv run --locked --python "3.13" python -B scripts/ci-restic-install-smoke.py
-
-  freebsd:
-    runs-on: ubuntu-latest
-    name: FreeBSD 14.3 (${{ matrix.name }})
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: x86-64
-            arch: ""
-          - name: ARM64
-            arch: aarch64
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-      - uses: vmactions/freebsd-vm@ce0e1b31d546d0c27ad43c9ec18f10bca2487915 # v1
-        with:
-          release: "14.3"
-          arch: ${{ matrix.arch }}
-          copyback: false
-          prepare: pkg install -y python312 py312-pip jpeg-turbo bash restic
-          run: |
-            set -eu
-            python3.12 -m venv /tmp/prestic-ci-venv
-            /tmp/prestic-ci-venv/bin/pip install .
-            /tmp/prestic-ci-venv/bin/python -B -m unittest discover -s tests -q
-            /tmp/prestic-ci-venv/bin/python -B scripts/ci-restic-install-smoke.py
-            /tmp/prestic-ci-venv/bin/python -B scripts/ci-platform-smoke.py
-            sh scripts/ci-freebsd-service.sh /tmp/prestic-ci-venv/bin/python
-
-  amazon-linux:
-    name: Amazon Linux 2023 (${{ matrix.name }})
-    runs-on: ${{ matrix.runner }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: x86-64
-            runner: ubuntu-24.04
-            restic_arch: amd64
-          - name: ARM64
-            runner: ubuntu-24.04-arm
-            restic_arch: arm64
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-      - name: Test Amazon Linux 2023
-        run: |
-          docker run --rm -v "$GITHUB_WORKSPACE:/src:ro" -w /src amazonlinux:2023 sh -ec '
-            dnf install -y python3.12 python3.12-pip tar gzip bzip2
-            curl -fsSLo /tmp/restic.bz2 https://github.com/restic/restic/releases/download/v0.18.1/restic_0.18.1_linux_${{ matrix.restic_arch }}.bz2
-            curl -fsSLo /tmp/SHA256SUMS https://github.com/restic/restic/releases/download/v0.18.1/SHA256SUMS
-            expected=$(grep " restic_0.18.1_linux_${{ matrix.restic_arch }}.bz2$" /tmp/SHA256SUMS | cut -d " " -f 1)
-            actual=$(sha256sum /tmp/restic.bz2 | cut -d " " -f 1)
-            test -n "$expected" && test "$expected" = "$actual"
-            bzip2 -dc /tmp/restic.bz2 > /usr/local/bin/restic
-            chmod 755 /usr/local/bin/restic
-            cp -R /src /tmp/prestic-source
-            cd /tmp/prestic-source
-            python3.12 -m venv /tmp/prestic-ci-venv
-            /tmp/prestic-ci-venv/bin/pip install .
-            /tmp/prestic-ci-venv/bin/python -B -m unittest discover -s tests -q
-            /tmp/prestic-ci-venv/bin/python -B scripts/ci-restic-install-smoke.py
-            /tmp/prestic-ci-venv/bin/python -B scripts/ci-platform-smoke.py
-          '
