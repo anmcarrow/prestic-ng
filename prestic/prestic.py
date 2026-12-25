@@ -197,7 +197,7 @@ def _retention_group(task):
     return host, sorted(paths), sorted(tags)
 
 
-def _render_retention_group_preview(output, group):
+def _retention_group_preview(output, group):
     entries = json.load(output)
     if not isinstance(entries, list):
         raise ValueError("Invalid Restic preview")
@@ -221,18 +221,41 @@ def _render_retention_group_preview(output, group):
         f"Tags: {json.dumps(tags, ensure_ascii=True)}",
     ]
     if not matching:
-        return "\n".join([*lines, "No matching snapshots.", ""])
+        return "\n".join([*lines, "No matching snapshots.", ""]), []
+    seen = set()
+    removals = []
     for key in ("keep", "remove"):
         snapshots = matching[0].get(key) or []
         if not isinstance(snapshots, list):
             raise ValueError("Invalid Restic preview snapshots")
         lines.append(f"{key.title()}: {len(snapshots)}")
+        ids = []
         for snapshot in snapshots:
             if (not isinstance(snapshot, dict) or not isinstance(snapshot.get("id"), str)
                     or not re.fullmatch(r"[0-9a-f]{64}", snapshot["id"])):
                 raise ValueError("Invalid Restic preview snapshot")
-            lines.append(f"  {snapshot['id']}")
-    return "\n".join([*lines, ""])
+            snapshot_paths, snapshot_tags = snapshot.get("paths"), snapshot.get("tags") or []
+            if (not isinstance(snapshot_paths, list) or not isinstance(snapshot_tags, list)
+                    or any(not isinstance(item, str) for item in [*snapshot_paths, *snapshot_tags])
+                    or snapshot.get("hostname") != host
+                    or sorted(snapshot_paths) != paths or sorted(snapshot_tags) != tags
+                    or snapshot["id"] in seen):
+                raise ValueError("Snapshot does not match retention group")
+            seen.add(snapshot["id"])
+            ids.append(snapshot["id"])
+        ids.sort()
+        lines.extend(f"  {snapshot_id}" for snapshot_id in ids)
+        if key == "keep":
+            kept = ids
+        else:
+            removals = ids
+    if removals and not kept:
+        raise ValueError("Refusing to remove every snapshot in the group")
+    return "\n".join([*lines, ""]), removals
+
+
+def _render_retention_group_preview(output, group):
+    return _retention_group_preview(output, group)[0]
 
 
 if sys.platform == "win32" and os.getenv("APPDATA") and Path(os.environ["APPDATA"]).exists():
@@ -628,7 +651,7 @@ def _maintenance_fingerprint(task, action):
 
 
 def request_task_control(
-    status_path, task_name, action, *, maintenance_fingerprint=None
+    status_path, task_name, action, *, maintenance_fingerprint=None, preview_token=None
 ):
     if not isinstance(action, str) or action not in {"run", "stop", "unlock", "maintenance-check", "maintenance-prune", "maintenance-preview"}:
         raise ValueError(f"unsupported task action: {action}")
@@ -639,6 +662,10 @@ def request_task_control(
         or not re.fullmatch(r"[0-9a-f]{64}", maintenance_fingerprint)
     ):
         raise ValueError("maintenance requires a configuration fingerprint")
+    if action == "maintenance-prune" and (
+        not isinstance(preview_token, str) or not re.fullmatch(r"[0-9a-f]{64}", preview_token)
+    ):
+        raise ValueError("pruning requires a confirmed preview")
 
     state = ConfigParser()
     try:
@@ -674,6 +701,8 @@ def request_task_control(
     }
     if maintenance_fingerprint is not None:
         request["maintenance_fingerprint"] = maintenance_fingerprint
+    if preview_token is not None:
+        request["preview_token"] = preview_token
     _atomic_write_private_text(
         control_dir / f"request-{request_id}.json",
         json.dumps(request, separators=(",", ":")),
@@ -1397,14 +1426,25 @@ class ServiceHandler(BaseHandler):
                 logging.warning("Queued task %s no longer matches the service configuration", task_name)
             return None
 
-    def _maintenance_guard_matches(self, task, action, fingerprint):
+    def _maintenance_guard_matches(self, task, action, fingerprint, preview_token=None):
         try:
-            if action == "maintenance-preview":
-                _retention_group(task)
+            group = _retention_group(task) if action in {"maintenance-preview", "maintenance-prune"} else None
         except ValueError:
             return False
+        if action == "maintenance-prune":
+            state = getattr(self, "state", None)
+            section = state[task.name] if state is not None and state.has_section(task.name) else None
+            if not (
+                group and section and isinstance(preview_token, str)
+                and re.fullmatch(r"[0-9a-f]{64}", preview_token)
+                and section.get("maintenance_preview_status", "") == "success"
+                and section.get("maintenance_preview_token", "") == preview_token
+                and section.get("maintenance_preview_fingerprint", "")
+                == _maintenance_fingerprint(task, "maintenance-preview")
+            ):
+                return False
         return bool(
-            task["repository"] and action in {"maintenance-check", "maintenance-preview"}
+            task["repository"] and action in {"maintenance-check", "maintenance-preview", "maintenance-prune"}
             and (action == "maintenance-check" or task["retention-policy"])
             and _maintenance_fingerprint(task, action) == fingerprint
         )
@@ -1505,10 +1545,11 @@ class ServiceHandler(BaseHandler):
                 success, message = False, "Unsupported task action"
             elif task is None:
                 success, message = False, "Task is not configured in this service"
-            elif action == "maintenance-prune":
-                success, message = False, "Pruning is disabled until an explicit snapshot group is supported"
-            elif action in {"maintenance-check", "maintenance-preview"}:
-                guard = (action, request.get("maintenance_fingerprint"))
+            elif action in {"maintenance-check", "maintenance-preview", "maintenance-prune"}:
+                guard = (
+                    action, request.get("maintenance_fingerprint"),
+                    request.get("preview_token"),
+                )
                 if not self._maintenance_guard_matches(task, *guard):
                     success, message = False, "Maintenance task or repository no longer matches"
                 else:
@@ -1924,6 +1965,7 @@ class ServiceHandler(BaseHandler):
             task_finished.clear()
         task_cancel_event = getattr(self, "_task_cancel_event", None)
         lock = getattr(self, "_active_task_lock", None)
+        guard = None
         if lock:
             with lock:
                 if task_cancel_event:
@@ -1932,7 +1974,7 @@ class ServiceHandler(BaseHandler):
                 self._active_task_name = task.name
                 if queued:
                     self._pending_manual_tasks.remove((task.name, action))
-                    getattr(self, "_pending_manual_guards", {}).pop(task.name, None)
+                    guard = getattr(self, "_pending_manual_guards", {}).pop(task.name, None)
         else:
             self._task_cancelled = False
             self._active_task_name = task.name
@@ -1940,7 +1982,12 @@ class ServiceHandler(BaseHandler):
             if action == "unlock":
                 self._run_unlock(task)
             elif action in {"maintenance-check", "maintenance-prune", "maintenance-preview"}:
-                self._run_maintenance(task, action)
+                if action == "maintenance-prune" and (
+                    not queued or guard is None or not self._maintenance_guard_matches(task, *guard)
+                ):
+                    self._record_maintenance_result(task, "maintenance_prune", "failed", "Confirmed preview is no longer valid.")
+                else:
+                    self._run_maintenance(task, action, preview_token=guard[2] if guard and action == "maintenance-prune" else None)
             else:
                 self._run_task(task)
             state = getattr(self, "state", None)
@@ -1968,11 +2015,54 @@ class ServiceHandler(BaseHandler):
     def _run_unlock(self, task):
         self._run_repository_operation(task, "unlock", ["unlock"])
 
-    def _run_maintenance(self, task, action):
+    def _record_maintenance_result(self, task, operation, result, message):
+        log_file = Path(PROG_HOME, "logs", f"{urllib.parse.quote(task.name, safe='')}-{operation}-{uuid.uuid4().hex}.txt")
+        try:
+            _ensure_private_directory(log_file.parent)
+            with _open_private_text(log_file, encoding="utf-8", errors="replace") as log:
+                log.write(message + "\n")
+        except (OSError, ValueError):
+            logging.warning("Could not write private %s log for %s", operation, task.name)
+            log_file = Path("-")
+        now = time.time()
+        self.save_state(task.name, {
+            f"{operation}_status": result, f"{operation}_started": now,
+            f"{operation}_finished": now, f"{operation}_exit_code": "",
+            f"{operation}_log_file": log_file.name,
+        })
+
+    def _run_maintenance(self, task, action, *, preview_token=None):
         if action == "maintenance-check":
             self._run_repository_operation(task, "maintenance_check", ["check"])
         elif action == "maintenance-prune":
-            raise ValueError("Pruning is disabled until an explicit snapshot group is supported")
+            fingerprint = _maintenance_fingerprint(task, "maintenance-prune")
+            if not self._maintenance_guard_matches(task, action, fingerprint, preview_token):
+                self._record_maintenance_result(task, "maintenance_prune", "failed", "Confirmed preview is no longer valid.")
+                return
+            self._run_maintenance(task, "maintenance-preview")
+            section = self.state[task.name]
+            current_token = section.get("maintenance_preview_token", "")
+            try:
+                removals = json.loads(section.get("maintenance_preview_removals", "[]"))
+            except ValueError:
+                removals = None
+            valid = (
+                section.get("maintenance_preview_status", "") == "success"
+                and current_token == preview_token
+                and fingerprint == _maintenance_fingerprint(task, "maintenance-prune")
+                and isinstance(removals, list)
+                and len(removals) <= 256
+                and all(isinstance(item, str) and re.fullmatch(r"[0-9a-f]{64}", item) for item in removals)
+            )
+            self.save_state(task.name, {"maintenance_preview_token": ""})
+            if self.cancel_event.is_set() or self._task_cancel_event.is_set():
+                self._record_maintenance_result(task, "maintenance_prune", "cancelled", "Prune cancelled before deletion.")
+            elif not valid:
+                self._record_maintenance_result(task, "maintenance_prune", "failed", "Preview changed, failed, or exceeds the removal limit; no snapshots were removed.")
+            elif not removals:
+                self._record_maintenance_result(task, "maintenance_prune", "success", "No snapshots to remove.")
+            else:
+                self._run_repository_operation(task, "maintenance_prune", ["forget", "--prune", *removals])
         elif action == "maintenance-preview":
             policy = _retention_args(task["retention-policy"])
             if not policy:
@@ -2006,16 +2096,21 @@ class ServiceHandler(BaseHandler):
             f"{operation}_finished": "",
             f"{operation}_exit_code": "",
             f"{operation}_log_file": log_file.name,
+            **({"maintenance_preview_token": "", "maintenance_preview_fingerprint": "",
+                "maintenance_preview_removals": ""} if operation == "maintenance_preview" else {}),
         })
         self.set_status(f"{operation} for {task.name}", True)
         result = "failed"
         exit_code = ""
         process = None
         captured = None
+        preview_values = {}
         try:
             if self.cancel_event.is_set() or self._task_cancel_event.is_set():
                 result = "cancelled"
             else:
+                if operation == "maintenance_prune" and not log_fd:
+                    raise OSError("A private log is required for pruning")
                 if preview_group:
                     if not log_fd:
                         raise OSError("A private log is required for a grouped preview")
@@ -2035,11 +2130,21 @@ class ServiceHandler(BaseHandler):
                 )
                 if captured and result == "success":
                     captured.seek(0)
-                    log_fd.write(_render_retention_group_preview(captured, preview_group))
+                    preview_text, removals = _retention_group_preview(captured, preview_group)
+                    log_fd.write(preview_text)
+                    log_fd.flush()
+                    fingerprint = _maintenance_fingerprint(task, "maintenance-preview")
+                    token = hashlib.sha256((fingerprint + "\n" + preview_text).encode("utf-8")).hexdigest()
+                    preview_values = {
+                        "maintenance_preview_token": token,
+                        "maintenance_preview_fingerprint": fingerprint,
+                        "maintenance_preview_removals": json.dumps(removals if len(removals) <= 256 else None),
+                    }
                 elif captured and log_fd:
                     log_fd.write("Restic preview did not complete successfully.\n")
         except (OSError, ValueError, TypeError):
             result = "failed"
+            preview_values = {}
             logging.exception("Could not run Restic %s for task %s", operation, task.name)
             if log_fd:
                 try:
@@ -2060,10 +2165,13 @@ class ServiceHandler(BaseHandler):
                     log_fd.close()
                 except OSError:
                     logging.warning("Could not close private %s log for %s", operation, task.name)
+                    result = "failed"
+                    preview_values = {}
             self.save_state(task.name, {
                 f"{operation}_status": result,
                 f"{operation}_finished": time.time(),
                 f"{operation}_exit_code": exit_code,
+                **preview_values,
             })
             self.set_status(f"{operation} for {task.name}: {result}")
             if task["notifications"]:
