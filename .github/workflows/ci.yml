@@ -57,7 +57,7 @@ jobs:
           enable-cache: false
       - run: uv sync --locked --project .github/ci-triage
       - env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.CI_TRIAGE_GITHUB_TOKEN }}
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
           LANGSMITH_TRACING: "false"
           LANGCHAIN_TRACING_V2: "false"

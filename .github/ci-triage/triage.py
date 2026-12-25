@@ -258,6 +258,8 @@ def publish(event, number, sha, actions):
 def main():
     command = sys.argv[1]
     if command == "direct":
+        if not os.environ.get("GH_TOKEN"):
+            raise RuntimeError("CI_TRIAGE_GITHUB_TOKEN is not configured")
         with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as stream:
             pr_event = json.load(stream)
         pr = pr_event["pull_request"]
