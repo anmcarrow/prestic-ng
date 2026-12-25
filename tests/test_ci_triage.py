@@ -106,6 +106,14 @@ class CITriageTests(unittest.TestCase):
         with self.assertRaises(TimeoutError):
             triage.invoke_with_timeout(slow_call, timeout_seconds=0.05)
 
+    def test_generate_source_patch_rejects_environment_and_security(self):
+        with patch.object(triage, "changed_source_files") as changed:
+            self.assertIsNone(triage.generate_source_patch(
+                "owner/repo", 7, "a" * 40,
+                {"workflow": "tests", "stages": ["environment"]},
+            ))
+            changed.assert_not_called()
+
     def test_publishing_is_idempotent_and_rechecks_sha(self):
         actions = ["tests"]
         with patch.object(triage, "api", side_effect=[self.pr, self.pr, {}]) as request:

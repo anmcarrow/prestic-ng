@@ -423,7 +423,13 @@ def main():
         number = int(os.environ["PR_NUMBER"])
         sha = os.environ["PR_SHA"]
         metadata = json.loads(os.environ["TRIAGE_METADATA"])
-        patch = generate_source_patch(repo, number, sha, validate_metadata(metadata))
+        try:
+            patch = generate_source_patch(repo, number, sha, validate_metadata(metadata))
+        except TimeoutError:
+            print("agent: OpenRouter timed out; no patch generated")
+            Path("agent-patch.json").unlink(missing_ok=True)
+            write_outputs(patch_ready="false")
+            return 0
         if patch is None:
             Path("agent-patch.json").unlink(missing_ok=True)
             write_outputs(patch_ready="false")
