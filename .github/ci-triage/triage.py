@@ -4,8 +4,10 @@ import re
 import sys
 import queue
 import threading
+import base64
 import urllib.parse
 import urllib.request
+from pathlib import Path, PurePosixPath
 from typing import Literal, TypedDict
 
 
@@ -162,6 +164,66 @@ class GraphState(TypedDict):
     actions: list[str]
 
 
+class SourcePatchFile(TypedDict):
+    path: str
+    content: str
+
+
+class SourcePatch(TypedDict):
+    summary: str
+    files: list[SourcePatchFile]
+
+
+ALLOWED_PATCH_ROOTS = ("prestic/",)
+MAX_PATCH_FILE_BYTES = 100_000
+MAX_PATCH_FILES = 3
+
+
+def validate_source_patch(patch):
+    if not isinstance(patch, dict) or set(patch) != {"summary", "files"}:
+        raise ValueError("Invalid source patch shape")
+    summary = patch["summary"]
+    files = patch["files"]
+    if not isinstance(summary, str) or not 1 <= len(summary) <= 500:
+        raise ValueError("Invalid patch summary")
+    if not isinstance(files, list) or not 1 <= len(files) <= MAX_PATCH_FILES:
+        raise ValueError("Invalid source patch file list")
+    seen = set()
+    validated = []
+    for item in files:
+        if not isinstance(item, dict) or set(item) != {"path", "content"}:
+            raise ValueError("Invalid source patch file")
+        path = item["path"]
+        content = item["content"]
+        if not isinstance(path, str) or not isinstance(content, str):
+            raise ValueError("Invalid source patch values")
+        posix = PurePosixPath(path)
+        if posix.is_absolute() or ".." in posix.parts or "\\" in path:
+            raise ValueError("Unsafe source patch path")
+        if not path.endswith(".py") or not path.startswith(ALLOWED_PATCH_ROOTS):
+            raise ValueError("Source patch path is outside the source-only allowlist")
+        if path in seen:
+            raise ValueError("Duplicate source patch path")
+        if len(content.encode("utf-8")) > MAX_PATCH_FILE_BYTES:
+            raise ValueError("Source patch file is too large")
+        seen.add(path)
+        validated.append({"path": path, "content": content})
+    return {"summary": summary, "files": validated}
+
+
+def apply_source_patch(patch_path):
+    with open(patch_path, encoding="utf-8") as stream:
+        patch = validate_source_patch(json.load(stream))
+    root = Path.cwd().resolve()
+    for item in patch["files"]:
+        destination = (root / item["path"]).resolve()
+        if root not in destination.parents:
+            raise ValueError("Source patch escaped repository")
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_text(item["content"], encoding="utf-8")
+    return patch
+
+
 def invoke_with_timeout(call, timeout_seconds):
     result = queue.Queue(maxsize=1)
 
@@ -226,6 +288,105 @@ def advise(metadata, model=None):
     return graph.compile().invoke({"metadata": validate_metadata(metadata)})["actions"]
 
 
+def changed_source_files(repo, number, sha):
+    files = github_pages(f"/repos/{repo}/pulls/{number}/files")
+    changed = []
+    for item in files:
+        path = item.get("filename")
+        if (
+            isinstance(path, str)
+            and path.endswith(".py")
+            and path.startswith(ALLOWED_PATCH_ROOTS)
+            and item.get("status") != "removed"
+            and len(changed) < MAX_PATCH_FILES
+        ):
+            changed.append(path)
+    return changed
+
+
+def read_source_file(repo, path, sha):
+    encoded = urllib.parse.quote(path, safe="/")
+    item = api(f"/repos/{repo}/contents/{encoded}?ref={urllib.parse.quote(sha, safe='')}")
+    content = item.get("content")
+    encoding = item.get("encoding")
+    if encoding != "base64" or not isinstance(content, str):
+        raise ValueError("Unable to read source file")
+    raw = base64.b64decode(content)
+    if len(raw) > MAX_PATCH_FILE_BYTES:
+        raise ValueError("Source file is too large")
+    return raw.decode("utf-8")
+
+
+def generate_source_patch(repo, number, sha, metadata, model=None):
+    if metadata["workflow"] not in {"tests", "build"} or "environment" in metadata["stages"]:
+        print("agent: no source patch for this failure category")
+        return None
+    paths = changed_source_files(repo, number, sha)
+    if not paths:
+        print("agent: no changed source files")
+        return None
+    source = []
+    for path in paths:
+        source.append({"path": path, "content": read_source_file(repo, path, sha)})
+
+    from langgraph.graph import END, START, StateGraph
+    from pydantic import BaseModel
+
+    class PatchFile(BaseModel):
+        path: str
+        content: str
+
+    class PatchResponse(BaseModel):
+        summary: str
+        files: list[PatchFile]
+
+    if model is None:
+        from langchain_openrouter import ChatOpenRouter
+
+        model = ChatOpenRouter(
+            model="openai/gpt-4.1-mini",
+            temperature=0,
+            max_tokens=4000,
+            max_retries=0,
+            timeout=30,
+            openrouter_provider={
+                "only": ["OpenAI"],
+                "allow_fallbacks": False,
+                "data_collection": "deny",
+                "zdr": True,
+                "require_parameters": True,
+            },
+        )
+
+    class PatchGraphState(TypedDict):
+        response: dict
+
+    def propose(state):
+        request = {
+            "summary": "Fix the failed test without changing CI, workflows, tests, docs, or secrets.",
+            "metadata": validate_metadata(metadata),
+            "source": source,
+        }
+        response = invoke_with_timeout(
+            lambda: model.with_structured_output(PatchResponse, method="json_schema").invoke([
+                ("system",
+                 "You repair application source code only. Return full corrected file contents for at most three "
+                 "Python files under prestic/. Never edit tests, .github, workflows, scripts, docs, secrets, "
+                 "configuration or dependencies. Never include shell commands or patch instructions."),
+                ("human", json.dumps(request, sort_keys=True)),
+            ]),
+            timeout_seconds=25,
+        )
+        return {"response": response.model_dump()}
+
+    graph = StateGraph(PatchGraphState)
+    graph.add_node("propose", propose)
+    graph.add_edge(START, "propose")
+    graph.add_edge("propose", END)
+    patch = validate_source_patch(graph.compile().invoke({"response": {}})["response"])
+    return patch
+
+
 def publish(event, number, sha, actions):
     repo = event["repository"]["full_name"]
     run = event["workflow_run"]
@@ -257,7 +418,23 @@ def publish(event, number, sha, actions):
 
 def main():
     command = sys.argv[1]
-    if command == "direct":
+    if command == "generate":
+        repo = os.environ["GITHUB_REPOSITORY"]
+        number = int(os.environ["PR_NUMBER"])
+        sha = os.environ["PR_SHA"]
+        metadata = json.loads(os.environ["TRIAGE_METADATA"])
+        patch = generate_source_patch(repo, number, sha, validate_metadata(metadata))
+        if patch is None:
+            Path("agent-patch.json").unlink(missing_ok=True)
+            write_outputs(patch_ready="false")
+            return 0
+        patch_path = Path("agent-patch.json")
+        patch_path.write_text(json.dumps(patch, ensure_ascii=False), encoding="utf-8")
+        write_outputs(patch_ready="true")
+    elif command == "apply-patch":
+        patch = apply_source_patch(os.environ.get("PATCH_FILE", "agent-patch.json"))
+        print("agent: applied source patch:", patch["summary"])
+    elif command == "direct":
         if not os.environ.get("GH_TOKEN"):
             raise RuntimeError("CI_TRIAGE_GITHUB_TOKEN is not configured")
         with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as stream:
