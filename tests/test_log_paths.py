@@ -134,6 +134,7 @@ journal_period = 1w
                 "backup-unlock-" + "b" * 32 + ".txt",
                 "backup-maintenance_check-" + "c" * 32 + ".txt",
                 "backup-maintenance_prune-" + "d" * 32 + ".txt",
+                "backup-maintenance_preview-" + "e" * 32 + ".txt",
             ]
             for index, name in enumerate(filenames):
                 path = log_dir / name

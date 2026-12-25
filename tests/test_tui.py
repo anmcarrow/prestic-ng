@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import json
 import tempfile
 import unittest
@@ -42,6 +43,69 @@ from prestic.tui import (
 
 
 class TuiTests(unittest.TestCase):
+    def test_prune_requires_review_and_explicit_confirmation(self):
+        test = self
+        task = Profile("backup", {
+            "repository": "/repo", "command": ["backup"],
+            "retention-policy": "--keep-last 1", "retention-host": "host",
+            "retention-paths": "/data", "retention-tags": "",
+        })
+        fingerprint = _maintenance_fingerprint(task, "maintenance-preview")
+        preview = "Retention preview for exact snapshot group\nKeep: 1\nRemove: 1\n"
+        token = hashlib.sha256((fingerprint + "\n" + preview).encode()).hexdigest()
+        config = ConfigParser()
+        config.read_dict({"__prestic__": {"pid": "123"}, "backup": {
+            "maintenance_preview_status": "success",
+            "maintenance_preview_log_file": "preview.txt",
+            "maintenance_preview_fingerprint": fingerprint,
+            "maintenance_preview_token": token,
+        }})
+
+        class CapturedApplication:
+            def __init__(self, **kwargs):
+                self.layout = kwargs["layout"]
+                self.key_bindings = kwargs["key_bindings"]
+                self.output = SimpleNamespace(get_size=lambda: Size(rows=24, columns=100))
+
+            def invalidate(self):
+                pass
+
+            def run(self, pre_run=None):
+                def press(key):
+                    binding = [item for item in self.key_bindings.bindings
+                               if item.keys == (key,) and item.filter()][-1]
+                    binding.handler(SimpleNamespace(app=self, key_sequence=[SimpleNamespace(key=key)]))
+
+                press("m")
+                press("down")
+                press("c-m")
+                request.assert_not_called()
+                press("down")
+                press("l")
+                test.assertEqual(self.layout.current_window.content.buffer.text, preview)
+                press("escape")
+                press("up")
+                press("c-m")
+                press("n")
+                request.assert_not_called()
+                press("c-m")
+                press("y")
+                request.assert_called_once_with(
+                    status_path, "backup", "maintenance-prune",
+                    maintenance_fingerprint=_maintenance_fingerprint(task, "maintenance-prune"),
+                    preview_token=token,
+                )
+
+        with tempfile.TemporaryDirectory() as temporary, patch(
+            "prestic.tui.Application", CapturedApplication
+        ), patch("prestic.tui._process_is_running", return_value=True), patch(
+            "prestic.tui.request_task_control", return_value="request"
+        ) as request:
+            status_path = Path(temporary, "status.ini")
+            Path(temporary, "logs").mkdir()
+            Path(temporary, "logs", "preview.txt").write_text(preview, encoding="utf-8")
+            run_tui([task], status_path, config, theme="dark")
+
     def test_missing_restic_warning_and_install_action(self):
         test = self
 
@@ -79,7 +143,7 @@ class TuiTests(unittest.TestCase):
             run_tui([], Path(temporary, "status.ini"), ConfigParser(), theme="dark")
             install.assert_called_once_with(Path(temporary))
 
-    def test_prune_confirmation_requires_room_to_show_policy_and_log(self):
+    def test_prune_is_blocked_when_service_is_stopped(self):
         test = self
         task = Profile("backup", {
             "repository": "/repo", "command": ["backup"],
@@ -102,7 +166,7 @@ class TuiTests(unittest.TestCase):
                                if item.keys == (key,) and item.filter()][-1]
                     binding.handler(SimpleNamespace(app=self, key_sequence=[SimpleNamespace(key=key)]))
                 footer = self.layout.container.children[2].content.children[-1].content.text()
-                test.assertIn("Enlarge terminal", "".join(text for _, text in footer))
+                test.assertIn("Service is not running", "".join(text for _, text in footer))
                 test.assertFalse(any(item.keys == ("y",) and item.filter() for item in self.key_bindings.bindings))
                 request.assert_not_called()
 
@@ -193,7 +257,7 @@ class TuiTests(unittest.TestCase):
 
                 press("m")
                 text = "".join(fragment for _, fragment in self.layout.current_window.content.text())
-                test.assertIn("prune disabled", text)
+                test.assertIn("prune and preview disabled", text)
                 test.assertIn("[SUCCESS]", text)
                 frame = self.layout.container.children[2].content.children[2].content
                 log = frame.children[1].children[1].get_container().content.buffer
@@ -224,6 +288,11 @@ class TuiTests(unittest.TestCase):
                 press("l")
                 test.assertIn("check output", self.layout.current_window.content.buffer.text)
                 press("escape")
+                press("down")
+                press("c-m")
+                request.assert_not_called()
+                footer = self.layout.container.children[2].content.children[-1].content.text()
+                test.assertIn("Configure retention policy", "".join(text for _, text in footer))
                 press("down")
                 press("c-m")
                 request.assert_not_called()
@@ -349,7 +418,7 @@ class TuiTests(unittest.TestCase):
         state["backup"]["run_history"] = "invalid"
         self.assertEqual(len(_history_entries(state, *row)), 1)
 
-    def test_history_and_maintenance_windows_require_prune_confirmation(self):
+    def test_history_and_maintenance_windows_support_preview_and_block_prune(self):
         test = self
         backup = Profile("backup", {
             "repository": "/repo", "command": ["backup"],
@@ -388,6 +457,7 @@ class TuiTests(unittest.TestCase):
                 content = "".join(text for _, text in self.layout.current_window.content.text())
                 test.assertIn("CHECK", content)
                 test.assertIn("FORGET --PRUNE", content)
+                test.assertIn("FORGET --DRY-RUN", content)
                 test.assertIn("--keep-daily 7", content)
                 frame = self.layout.container.children[2].content.children[2].content
                 log = frame.children[1].children[1].get_container().content.buffer
@@ -401,13 +471,11 @@ class TuiTests(unittest.TestCase):
                 press("down")
                 press("c-m")
                 request.assert_not_called()
-                press("n")
-                request.assert_not_called()
+                press("down")
                 press("c-m")
-                press("y")
                 request.assert_called_once_with(
-                    status_path, "backup", "maintenance-prune",
-                    maintenance_fingerprint=_maintenance_fingerprint(backup, "maintenance-prune"),
+                    status_path, "backup", "maintenance-preview",
+                    maintenance_fingerprint=_maintenance_fingerprint(backup, "maintenance-preview"),
                 )
                 press("escape")
                 request.reset_mock()

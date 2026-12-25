@@ -272,21 +272,53 @@ source check is not a guarantee that a backup will succeed.
 
 Press `h` for the selected task's run history and Enter to open a recorded
 run's log. Press `m` for maintenance of the selected profile's repository:
-`check` or `forget --prune`. Select an action and press Enter to queue it
+`check`, `forget --dry-run`, or `forget --prune`. Select an action and press Enter to queue it
 through the service; `l` opens its latest log and `s` requests cancellation.
 The lower panel follows the latest output for the selected maintenance action.
 
-Pruning requires an explicit `retention-policy` in the selected profile, for
+The preview requires an explicit `retention-policy` in the selected profile, for
 example `retention-policy = --keep-daily 7 --keep-weekly 4 --keep-monthly 12`.
 Supported options are `--keep-last`, `--keep-hourly`, `--keep-daily`,
 `--keep-weekly`, `--keep-monthly`, and `--keep-yearly`, each with a positive
 integer. The policy is inherited like other profile settings. Without it,
-pruning is disabled. `forget --prune` removes snapshots according to Restic's
-grouping and the displayed policy, and requires confirmation. The service
-validates the target and policy before queuing and before execution; if they
+the preview is disabled. Without a group configuration the preview includes
+all groups considered by Restic. To preview one exact group, configure all
+three settings, for example:
+
+```ini
+retention-host = backup-host
+retention-paths = "/data/projects" "/data/photos"
+retention-tags = personal daily
+```
+
+Paths and tags must match the complete sets recorded in the snapshot; an empty
+`retention-tags =` matches only snapshots without tags. The preview does not
+delete snapshots. To prune, first run and open the exact-group preview with `l`,
+then select `forget --prune` and explicitly confirm. The service repeats the
+preview and aborts if the result or configuration changed. It passes only the
+reviewed snapshot IDs to Restic, with a limit of 256 removals per operation;
+adjust the policy in stages if it selects more. Prune reclaims unreferenced data across the
+repository and interruption can leave an operation partly completed.
+
+The repeat preview and deletion are separate Restic commands: another client
+can change the repository between them. Avoid concurrent repository changes
+during maintenance. These controls do not restrict separately configured
+Restic commands from deleting data.
+The service validates the target and policy before queuing and before execution; if they
 change while queued, the service drops the request and logs a warning.
+Pruning is also rejected if the loaded configuration file changes or becomes
+unavailable; restart the service after configuration changes.
 Maintenance has separate status and logs and does not change backup history
 or scheduling.
+
+Automatic pruning is disabled unless `prune-schedule` is set directly in the
+profile, for example `prune-schedule = weekly at 03:00`. It is not inherited
+from `[DEFAULT]` or another profile. It also requires the explicit retention
+policy and exact group above. This setting authorizes automatic deletion: the
+service previews and rechecks the group before removing snapshot IDs, without
+interactive confirmation. While running, the service skips occurrences more
+than 60 seconds late; on restart it skips all missed occurrences. Failures are
+not retried until the next scheduled occurrence.
 Restart the service after upgrading to enable the maintenance controls.
 Run history is retained
 in the private status file for the most recent 50 runs per task; older state
