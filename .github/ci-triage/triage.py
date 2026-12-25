@@ -183,11 +183,22 @@ def advise(metadata, model=None):
 
     def select_actions(state):
         data = validate_metadata(state["metadata"])
-        response = model.with_structured_output(Advice, method="json_schema").invoke([
-            ("system", "Choose up to three relevant next steps. Only job stage categories are known; "
-             "do not infer the root cause. Always include inspect_logs."),
-            ("human", json.dumps(data, sort_keys=True)),
-        ])
+        import signal
+
+        def timeout_handler(signum, frame):
+            raise TimeoutError("OpenRouter advice timed out")
+
+        previous = signal.signal(signal.SIGALRM, timeout_handler)
+        signal.alarm(25)
+        try:
+            response = model.with_structured_output(Advice, method="json_schema").invoke([
+                ("system", "Choose up to three relevant next steps. Only job stage categories are known; "
+                 "do not infer the root cause. Always include inspect_logs."),
+                ("human", json.dumps(data, sort_keys=True)),
+            ])
+        finally:
+            signal.alarm(0)
+            signal.signal(signal.SIGALRM, previous)
         return {"actions": validate_actions(response.actions)}
 
     graph = StateGraph(GraphState)
@@ -249,7 +260,11 @@ def main():
         if result is None:
             print("direct: eligible=false")
             return 0
-        actions = advise(result["metadata"])
+        try:
+            actions = advise(result["metadata"])
+        except TimeoutError:
+            actions = ["inspect_logs", "environment"]
+            print("direct: OpenRouter timed out; publishing bounded fallback")
         publish(event, result["number"], result["sha"], actions)
     elif command == "gather":
         with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as stream:

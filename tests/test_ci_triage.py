@@ -96,6 +96,18 @@ class CITriageTests(unittest.TestCase):
             self.assertIsNone(triage.gather(self.event))
             self.assertEqual(request.call_count, 1)
 
+    def test_advise_times_out_instead_of_hanging(self):
+        class SlowModel:
+            def with_structured_output(self, schema, method):
+                return self
+
+            def invoke(self, messages):
+                import time
+                time.sleep(30)
+
+        with self.assertRaises(TimeoutError):
+            triage.advise({"workflow": "tests", "stages": ["environment"]}, SlowModel())
+
     def test_publishing_is_idempotent_and_rechecks_sha(self):
         actions = ["tests"]
         with patch.object(triage, "api", side_effect=[self.pr, self.pr, {}]) as request:
