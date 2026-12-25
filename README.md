@@ -272,9 +272,35 @@ source check is not a guarantee that a backup will succeed.
 
 Press `h` for the selected task's run history and Enter to open a recorded
 run's log. Press `m` for maintenance of the selected profile's repository:
-`check`, `forget --dry-run`, or `forget --prune`. Select an action and press Enter to queue it
+`check`, `check --read-data-subset`, `forget --dry-run`, or `forget --prune`. Select an action and press Enter to queue it
 through the service; `l` opens its latest log and `s` requests cancellation.
 The lower panel follows the latest output for the selected maintenance action.
+Select either check and press `h` to view its separate history and open its
+recorded logs. Check results do not update backup history or successful-backup
+time.
+
+Data checks require an explicit `check-data-subset`, for example `5%`, `1/10`,
+or `2G`. `100%` explicitly reads all data and can be expensive. Metadata and
+data checks can be scheduled independently:
+
+```ini
+check-schedule = daily at 02:00
+check-data-schedule = weekly at 03:00
+check-data-subset = 5%
+check-notification-events = metadata-failed data-failed
+```
+
+Both schedules and check notification events must be set directly in the
+profile; they are not inherited from `[DEFAULT]` or another profile. Checks
+are not scheduled and external check notifications are not sent by default.
+When explicitly enabled, check events use the existing email/webhook settings;
+supported events are `metadata-success`, `metadata-failed`,
+`metadata-cancelled`, `data-success`, `data-failed`, and `data-cancelled`.
+Notifications do not include Restic output. Interrupted checks are recorded
+on service restart but do not trigger external notifications. Missed checks
+more than 60 seconds late are skipped, as are all missed checks on restart;
+failures are not retried until the next occurrence. Each check history retains
+up to 50 entries; log rotation may remove older referenced logs.
 
 The preview requires an explicit `retention-policy` in the selected profile, for
 example `retention-policy = --keep-daily 7 --keep-weekly 4 --keep-monthly 12`.

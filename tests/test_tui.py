@@ -417,6 +417,14 @@ class TuiTests(unittest.TestCase):
         self.assertIn(("class:status.neutral", "not checked"), details)
         state["backup"]["run_history"] = "invalid"
         self.assertEqual(len(_history_entries(state, *row)), 1)
+        state["backup"]["maintenance_check_data_history"] = json.dumps([
+            {"finished": 1735689601, "status": "failed", "duration": 3, "log_file": "data.txt"},
+        ])
+        self.assertEqual(
+            _history_entries(state, *row, "maintenance_check_data_history")[0]["log_file"],
+            "data.txt",
+        )
+        self.assertEqual(_history_entries(state, *row, "maintenance_check_history"), [])
 
     def test_history_and_maintenance_windows_support_preview_and_block_prune(self):
         test = self
@@ -459,6 +467,10 @@ class TuiTests(unittest.TestCase):
                 test.assertIn("FORGET --PRUNE", content)
                 test.assertIn("FORGET --DRY-RUN", content)
                 test.assertIn("--keep-daily 7", content)
+                press("h")
+                test.assertIn("No recorded runs", "".join(text for _, text in self.layout.current_window.content.text()))
+                press("escape")
+                press("m")
                 frame = self.layout.container.children[2].content.children[2].content
                 log = frame.children[1].children[1].get_container().content.buffer
                 test.assertEqual(log.text, "No maintenance log available.")

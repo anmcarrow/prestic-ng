@@ -237,7 +237,7 @@ def _task_rows(tasks, state, now=None):
         status["unlock_status"] = state.get(task.name, "unlock_status", fallback="")
         status["unlock_exit_code"] = state.get(task.name, "unlock_exit_code", fallback="")
         status["unlock_log_file"] = state.get(task.name, "unlock_log_file", fallback="")
-        for operation in ("maintenance_check", "maintenance_prune", "maintenance_preview"):
+        for operation in ("maintenance_check", "maintenance_check_data", "maintenance_prune", "maintenance_preview"):
             for field in ("status", "exit_code", "log_file"):
                 key = f"{operation}_{field}"
                 status[key] = state.get(task.name, key, fallback="")
@@ -259,6 +259,7 @@ def _summary_fragments(rows):
     running = sum(
         status["activity"] == "running"
         or status.get("maintenance_check_status") == "running"
+        or status.get("maintenance_check_data_status") == "running"
         or status.get("maintenance_prune_status") == "running"
         or status.get("maintenance_preview_status") == "running"
         for _, status in rows
@@ -282,13 +283,13 @@ def _summary_fragments(rows):
     ]
 
 
-_MAINTENANCE_ACTIONS = ("maintenance-check", "maintenance-prune", "maintenance-preview")
+_MAINTENANCE_ACTIONS = ("maintenance-check", "maintenance-prune", "maintenance-preview", "maintenance-check-data")
 
 
-def _history_entries(config, task, status):
+def _history_entries(config, task, status, key="run_history"):
     section = config[task.name] if config.has_section(task.name) else None
     history = [
-        entry for entry in _read_run_history(section)
+        entry for entry in _read_run_history(section, key)
         if isinstance(entry.get("finished"), (int, float))
         and math.isfinite(entry["finished"])
         and isinstance(entry.get("status"), str)
@@ -297,7 +298,7 @@ def _history_entries(config, task, status):
             or isinstance(entry["duration"], (int, float)) and math.isfinite(entry["duration"])
         )
     ]
-    if not history and status["completed_at"] is not None:
+    if key == "run_history" and not history and status["completed_at"] is not None:
         history = [{
             "finished": status["completed_at"],
             "status": status["completed_status"],
@@ -413,7 +414,7 @@ def _detail_fragments(row, log_tail=None, *, service_status=None, readiness=None
                 ("", "\n"), ("class:muted", "Unlock log: "),
                 ("", _clean_text(status["unlock_log_file"])),
             ])
-    for operation, label in (("maintenance_check", "Last check"), ("maintenance_prune", "Last prune"), ("maintenance_preview", "Last preview")):
+    for operation, label in (("maintenance_check", "Last metadata check"), ("maintenance_check_data", "Last data check"), ("maintenance_prune", "Last prune"), ("maintenance_preview", "Last preview")):
         result = status.get(f"{operation}_status")
         if result:
             style = "class:status.running" if result == "running" else _result_style(result)
@@ -530,6 +531,7 @@ def run_tui(tasks, status_path, initial_state=None, theme="auto", refresh_interv
         "action_message": None,
         "overlay": None,
         "overlay_index": 0,
+        "history_key": "run_history",
         "confirm_prune": False,
         "viewed_preview": None,
         "overlay_log_file": None,
@@ -726,7 +728,7 @@ def run_tui(tasks, status_path, initial_state=None, theme="auto", refresh_interv
         if state["overlay"] == "maintenance":
             text = ("Confirm deletion and prune: y yes  n/Esc cancel"
                     if state["confirm_prune"] else
-                    "Up/Down select  Enter run  l log  s stop  Esc close")
+                    "Up/Down select  Enter run  h history  l log  s stop  Esc close")
             if state["action_message"]:
                 text = f"{state['action_message']}  |  {text}"
             return [("class:muted", text)]
@@ -782,7 +784,7 @@ def run_tui(tasks, status_path, initial_state=None, theme="auto", refresh_interv
             return [("class:muted", "No task selected.")]
         task, status = row
         if state["overlay"] == "history":
-            entries = _history_entries(state["status_config"], task, status)
+            entries = _history_entries(state["status_config"], task, status, state["history_key"])
             if not entries:
                 return [("class:muted", "No recorded runs.")]
             height = max(1, app.output.get_size().rows - 5)
@@ -803,17 +805,20 @@ def run_tui(tasks, status_path, initial_state=None, theme="auto", refresh_interv
             return [("class:status.warning", f"Configured task: {_clean_text(task.name)}\n"
                      "This task can delete snapshots using its configured arguments.")]
         state["overlay_index"] = min(state["overlay_index"], len(_MAINTENANCE_ACTIONS) - 1)
-        lines = [("class:muted", f"Target: {_clean_text(task.name)} (configured repository)\n\n")]
+        lines = [("class:muted", f"Target: {_clean_text(task.name)} (configured repository)\n")]
         for index, action in enumerate(_MAINTENANCE_ACTIONS):
             marker = "> " if index == state["overlay_index"] else "  "
             label = {
                 "maintenance-check": "CHECK",
+                "maintenance-check-data": "CHECK DATA SUBSET",
                 "maintenance-prune": "FORGET --PRUNE (deletes snapshots)",
                 "maintenance-preview": "FORGET --DRY-RUN (preview only)",
             }[action]
             if action == "maintenance-prune" and not task["retention-policy"]:
                 label += " - disabled"
             elif action == "maintenance-preview" and not task["retention-policy"]:
+                label += " - disabled"
+            elif action == "maintenance-check-data" and not task["check-data-subset"]:
                 label += " - disabled"
             key = action.replace("-", "_")
             result = status.get(f"{key}_status") or "never"
@@ -1136,6 +1141,7 @@ def run_tui(tasks, status_path, initial_state=None, theme="auto", refresh_interv
             event.app.invalidate()
             return
         state["overlay"] = "history" if event.key_sequence[-1].key == "h" else "maintenance"
+        state["history_key"] = "run_history"
         state["overlay_index"] = 0
         state["confirm_prune"] = False
         state["action_message"] = None
@@ -1160,7 +1166,7 @@ def run_tui(tasks, status_path, initial_state=None, theme="auto", refresh_interv
         if row is None:
             return
         entries = (
-            _history_entries(state["status_config"], *row)
+            _history_entries(state["status_config"], *row, state["history_key"])
             if state["overlay"] == "history" else _MAINTENANCE_ACTIONS
         )
         delta = -1 if event.key_sequence[-1].key == "up" else 1
@@ -1195,6 +1201,8 @@ def run_tui(tasks, status_path, initial_state=None, theme="auto", refresh_interv
                 state["confirm_prune"] = True
         elif action == "maintenance-preview" and not task["retention-policy"]:
             state["action_message"] = "Set retention-policy before applying retention"
+        elif action == "maintenance-check-data" and not task["check-data-subset"]:
+            state["action_message"] = "Set check-data-subset before checking data"
         else:
             request_selected_action(action, task)
         event.app.invalidate()
@@ -1206,7 +1214,7 @@ def run_tui(tasks, status_path, initial_state=None, theme="auto", refresh_interv
     @key_bindings.add("enter", filter=Condition(lambda: state["overlay"] == "history"))
     def _(event):
         row = selected_row()
-        entries = _history_entries(state["status_config"], *row) if row else []
+        entries = _history_entries(state["status_config"], *row, state["history_key"]) if row else []
         if not entries or state["overlay_index"] >= len(entries):
             return
         filename = entries[state["overlay_index"]].get("log_file")
@@ -1220,6 +1228,18 @@ def run_tui(tasks, status_path, initial_state=None, theme="auto", refresh_interv
         state["full_log"] = True
         update_log_display(force_full=True)
         event.app.layout.focus(log_window)
+        event.app.invalidate()
+
+    @key_bindings.add("h", filter=Condition(lambda: state["overlay"] == "maintenance" and not state["confirm_prune"]))
+    def _(event):
+        action = _MAINTENANCE_ACTIONS[state["overlay_index"]]
+        if action not in {"maintenance-check", "maintenance-check-data"}:
+            state["action_message"] = "Select a check to view its history"
+        else:
+            state["history_key"] = f"{action.replace('-', '_')}_history"
+            state["overlay"] = "history"
+            state["overlay_index"] = 0
+            state["action_message"] = None
         event.app.invalidate()
 
     @key_bindings.add("y", filter=Condition(lambda: state["overlay"] == "maintenance" and state["confirm_prune"]))
