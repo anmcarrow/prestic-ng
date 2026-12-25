@@ -82,7 +82,7 @@ jobs:
         run: python3 .github/ci-triage/triage.py publish
 
   agent-generate:
-    needs: [gather, advise]
+    needs: gather
     if: needs.gather.outputs.eligible == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 5
