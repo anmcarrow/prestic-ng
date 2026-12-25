@@ -8,6 +8,7 @@ import tempfile
 import time
 import unittest
 from configparser import ConfigParser
+from datetime import datetime
 from pathlib import Path
 from threading import Event, Lock, Thread
 from types import SimpleNamespace
@@ -15,6 +16,7 @@ from unittest.mock import Mock, call, patch
 
 from prestic.prestic import (
     Profile,
+    BaseHandler,
     ServiceHandler,
     _maintenance_fingerprint,
     _open_private_text,
@@ -49,6 +51,7 @@ class ProcessLifecycleTests(unittest.TestCase):
         handler._task_finished.set()
         handler._task_cancelled = False
         handler.shutdown_grace_seconds = 3
+        handler._config_matches_loaded = Mock(return_value=True)
         return handler
 
     def make_task(self, name="backup", **options):
@@ -135,6 +138,146 @@ class ProcessLifecycleTests(unittest.TestCase):
         task["retention-tags"] = "tag tag"
         with self.assertRaises(ValueError):
             _retention_group(task)
+
+    def test_prune_schedule_is_explicit_and_never_inherited(self):
+        config = """\
+[DEFAULT]
+prune-schedule = daily at 01:00
+[parent]
+repository = /repo
+command = backup
+prune-schedule = daily at 02:00
+[child]
+inherit = parent
+[explicit]
+inherit = parent
+prune-schedule = weekly at 03:00
+"""
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary, "config.ini")
+            path.write_text(config, encoding="utf-8")
+            handler = BaseHandler(path)
+        self.assertIsNone(handler.profiles["child"]["prune-schedule"])
+        self.assertIsNone(handler.profiles["child"].next_prune_run)
+        self.assertIsNotNone(handler.profiles["parent"].next_prune_run)
+        self.assertIsNotNone(handler.profiles["explicit"].next_prune_run)
+        with self.assertRaises(ValueError):
+            self.make_task(**{"prune-schedule": "invalid"})
+        explicit = handler.profiles["explicit"]
+        previous = explicit.next_prune_run
+        with self.assertRaises(ValueError):
+            explicit["prune-schedule"] = "invalid"
+        self.assertEqual(explicit["prune-schedule"], "weekly at 03:00")
+        self.assertEqual(explicit.next_prune_run, previous)
+
+    def test_pruning_rejects_changed_or_missing_configuration_file(self):
+        config = ("[backup]\nrepository = /repo\ncommand = backup\nnotifications = false\n"
+                  "retention-policy = --keep-last 1\nretention-host = host\n"
+                  "retention-paths = /data\nretention-tags =\n"
+                  "prune-schedule = daily at 01:00\n")
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary, "config.ini")
+            path.write_text(config, encoding="utf-8")
+            handler = ServiceHandler(path, headless=True)
+            handler.set_status = Mock()
+            handler.gui = None
+            self.assertTrue(handler._config_matches_loaded())
+            path.write_text(config.replace("prune-schedule = daily at 01:00\n", ""), encoding="utf-8")
+            self.assertFalse(handler._config_matches_loaded())
+            task = handler.tasks[0]
+            task.run = Mock()
+            task.next_prune_run = datetime.now().replace(microsecond=0)
+            handler.run_scheduled_prune(task)
+            task.run.assert_not_called()
+            self.assertEqual(handler.state["backup"]["maintenance_prune_status"], "failed")
+            path.unlink()
+            self.assertFalse(handler._config_matches_loaded())
+
+    def test_scheduled_prune_window_and_failed_attempt_are_not_retried(self):
+        handler = self.make_handler()
+        handler.run_task = Mock()
+        task = self.make_task(**{"prune-schedule": "daily at 01:00"})
+        now = float(int(time.time()))
+        with patch("prestic.prestic.time.time", return_value=now):
+            task.next_prune_run = datetime.fromtimestamp(now - 59)
+            handler.run_scheduled_prune(task)
+            handler.run_task.assert_called_once()
+            self.assertGreater(task.next_prune_run.timestamp(), now)
+            handler.run_task.reset_mock()
+            task.next_prune_run = datetime.fromtimestamp(now - 60)
+            handler.run_scheduled_prune(task)
+            handler.run_task.assert_called_once()
+            handler.run_task.reset_mock()
+            task.next_prune_run = datetime.fromtimestamp(now - 61)
+            handler.run_scheduled_prune(task)
+            handler.run_task.assert_not_called()
+            self.assertGreater(task.next_prune_run.timestamp(), now)
+            task.next_prune_run = datetime.fromtimestamp(now)
+            handler.run_task.side_effect = RuntimeError("failed")
+            with self.assertRaises(RuntimeError):
+                handler.run_scheduled_prune(task)
+            self.assertGreater(task.next_prune_run.timestamp(), now)
+
+    def test_scheduler_checks_prune_without_backup_schedule(self):
+        handler = self.make_handler()
+        handler.tasks = [self.make_task(**{"prune-schedule": "daily at 01:00"})]
+        task = handler.tasks[0]
+        task.next_prune_run = datetime.fromtimestamp(int(time.time()) - 1)
+        handler.running = True
+        handler._scheduler_event = SimpleNamespace(clear=Mock(), wait=Mock())
+        handler._next_manual_task = Mock(return_value=None)
+        handler.check_stale_tasks = Mock()
+
+        def finish(selected):
+            self.assertIs(selected, task)
+            selected.next_prune_run = None
+            handler.running = False
+
+        handler.run_scheduled_prune = Mock(side_effect=finish)
+        handler.proc_scheduler()
+        handler.run_scheduled_prune.assert_called_once_with(task)
+
+    def test_scheduled_prune_requires_group_and_aborts_if_schedule_changes(self):
+        handler = self.make_handler()
+        handler._task_cancel_event = Event()
+        task = self.make_task(**{
+            "repository": "/repo", "retention-policy": "--keep-last 1",
+            "prune-schedule": "daily at 01:00",
+        })
+        task.run = Mock()
+        task.next_prune_run = datetime.now().replace(microsecond=0)
+        handler.run_scheduled_prune(task)
+        task.run.assert_not_called()
+        self.assertEqual(handler.state["backup"]["maintenance_prune_status"], "failed")
+
+        task["retention-host"] = "host"
+        task["retention-paths"] = "/data"
+        task["retention-tags"] = ""
+        entry = {
+            "host": "host", "paths": ["/data"], "tags": [],
+            "keep": [{"id": "1" * 64, "hostname": "host", "paths": ["/data"]}],
+            "remove": [{"id": "2" * 64, "hostname": "host", "paths": ["/data"]}],
+        }
+
+        def fake_restic(command, **kwargs):
+            kwargs["stdout"].write(json.dumps([entry]))
+            kwargs["stdout"].flush()
+            if task.run.call_count == 2:
+                task["prune-schedule"] = "weekly at 02:00"
+            return SimpleNamespace(poll=lambda: 0, wait=lambda: 0)
+
+        task.run.side_effect = fake_restic
+        task.next_prune_run = datetime.now().replace(microsecond=0)
+        handler.run_scheduled_prune(task)
+        self.assertEqual(handler.state["backup"]["maintenance_prune_status"], "failed")
+        self.assertEqual(task.run.call_count, 2)
+        self.assertTrue(all("--dry-run" in call.args[0] for call in task.run.call_args_list))
+        task.run.reset_mock(side_effect=True)
+        handler.cancel_event.set()
+        task.next_prune_run = datetime.now().replace(microsecond=0)
+        handler.run_scheduled_prune(task)
+        task.run.assert_not_called()
+        self.assertEqual(handler.state["backup"]["maintenance_prune_status"], "cancelled")
 
     def test_group_preview_rejects_invalid_restic_output(self):
         from io import StringIO
@@ -257,6 +400,8 @@ class ProcessLifecycleTests(unittest.TestCase):
                 "RESTIC_PASSWORD": "synthetic-test-password",
                 "RESTIC_CACHE_DIR": str(root / "cache"),
             }
+            if os.environ.get("SYSTEMROOT"):
+                env["SYSTEMROOT"] = os.environ["SYSTEMROOT"]
 
             def invoke(*args):
                 return subprocess.run(
@@ -273,6 +418,8 @@ class ProcessLifecycleTests(unittest.TestCase):
                        "--tag", "green", "--time", f"2025-01-{day} 12:00:00")
             snapshots = json.loads(invoke("snapshots", "--json"))
             before = {item["id"] for item in snapshots}
+            snapshot_path = next(item["paths"][0] for item in snapshots
+                                 if item["hostname"] == "synthetic-a" and len(item["paths"]) == 1)
             handler = self.make_handler()
             handler._task_cancel_event = Event()
             handler._active_task_lock = Lock()
@@ -293,7 +440,7 @@ class ProcessLifecycleTests(unittest.TestCase):
                 log = (root / "state" / "logs" / state["maintenance_preview_log_file"]).read_text()
                 self.assertIn("remove", log.lower())
                 task["retention-host"] = "synthetic-a"
-                task["retention-paths"] = [str(source)]
+                task["retention-paths"] = [snapshot_path]
                 for tag in ("green", ""):
                     task["retention-tags"] = tag
                     handler.run_task(task, action="maintenance-preview")
@@ -302,7 +449,7 @@ class ProcessLifecycleTests(unittest.TestCase):
                     expected = {
                         item["id"] for item in snapshots
                         if item["hostname"] == "synthetic-a" and (item.get("tags") or []) == ([tag] if tag else [])
-                        and item["paths"] == [str(source)]
+                        and item["paths"] == [snapshot_path]
                     }
                     self.assertEqual(len(expected), 2)
                     for snapshot_id in before:
@@ -338,6 +485,17 @@ class ProcessLifecycleTests(unittest.TestCase):
                 self.assertFalse(handler._maintenance_guard_matches(
                     task, "maintenance-prune", _maintenance_fingerprint(task, "maintenance-prune"), token,
                 ))
+                task["retention-tags"] = ""
+                task["prune-schedule"] = "daily at 01:00"
+                task.next_prune_run = datetime.now().replace(microsecond=0)
+                before_scheduled = remaining
+                handler.run_scheduled_prune(task)
+                self.assertEqual(state["maintenance_prune_status"], "success")
+                scheduled_removed = set(json.loads(state["maintenance_preview_removals"]))
+                self.assertEqual(len(scheduled_removed), 1)
+                scheduled_after = {item["id"] for item in json.loads(invoke("snapshots", "--json"))}
+                self.assertEqual(scheduled_after, before_scheduled - scheduled_removed)
+                self.assertGreater(task.next_prune_run, datetime.now())
             self.assertEqual(len(before), 8)
 
     def test_journal_rotation_runs_after_failed_backup_and_unlock(self):
@@ -691,6 +849,7 @@ class ProcessLifecycleTests(unittest.TestCase):
             handler._active_task_name = None
             handler._pending_manual_tasks = []
             handler.state = ConfigParser()
+            handler._config_matches_loaded = Mock(return_value=True)
 
             def submit(action, fingerprint=None):
                 request_id = request_task_control(

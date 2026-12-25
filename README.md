@@ -306,8 +306,19 @@ during maintenance. These controls do not restrict separately configured
 Restic commands from deleting data.
 The service validates the target and policy before queuing and before execution; if they
 change while queued, the service drops the request and logs a warning.
+Pruning is also rejected if the loaded configuration file changes or becomes
+unavailable; restart the service after configuration changes.
 Maintenance has separate status and logs and does not change backup history
 or scheduling.
+
+Automatic pruning is disabled unless `prune-schedule` is set directly in the
+profile, for example `prune-schedule = weekly at 03:00`. It is not inherited
+from `[DEFAULT]` or another profile. It also requires the explicit retention
+policy and exact group above. This setting authorizes automatic deletion: the
+service previews and rechecks the group before removing snapshot IDs, without
+interactive confirmation. While running, the service skips occurrences more
+than 60 seconds late; on restart it skips all missed occurrences. Failures are
+not retried until the next scheduled occurrence.
 Restart the service after upgrading to enable the maintenance controls.
 Run history is retained
 in the private status file for the most recent 50 runs per task; older state

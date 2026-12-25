@@ -56,6 +56,7 @@ PROG_BUILD = "$Format:%h$"
 _RUN_HISTORY_LIMIT = 50
 _JOURNAL_OPTIONS = ("keep_journals", "last_journals", "prune-logs-after")
 _DEFAULT_JOURNAL_AGE = 14 * 86400
+_PRUNE_SCHEDULE_WINDOW = 60
 
 
 def _read_run_history(section):
@@ -282,6 +283,7 @@ class Profile:
         ("retention-host", "str", None, None),
         ("retention-paths", "list", None, []),
         ("retention-tags", "list", None, []),
+        ("prune-schedule", "str", None, None),
         ("keep_journals", "journal-duration", None, None),
         ("last_journals", "journal-count", None, None),
         ("prune-logs-after", "journal-days", None, None),
@@ -328,6 +330,7 @@ class Profile:
         self._parents = []
         self.last_run = None
         self.next_run = None
+        self.next_prune_run = None
 
         for key in properties:
             self[key] = properties[key]
@@ -342,6 +345,11 @@ class Profile:
     def __setitem__(self, key, value):
         key = self._keymap.get(key, key)
         datatype = self._types.get(key)
+        if key == "prune-schedule":
+            try:
+                _parse_schedule(str(value))
+            except ValueError as error:
+                raise ValueError(f"invalid {key} for profile {self.name}: {error}") from error
         if key in _JOURNAL_OPTIONS:
             if datatype == "journal-duration":
                 if isinstance(value, int):
@@ -383,29 +391,36 @@ class Profile:
             self._properties[key] = value
         else:  # if datatype == "str":
             self._properties[key] = str(value)
-        if key == "schedule":
+        if key in {"schedule", "prune-schedule"}:
             try:
-                self.next_run = self.find_next_run()
+                next_run = self.find_next_run(schedule=self[key])
             except ValueError as error:
                 raise ValueError(
-                    f"invalid schedule for profile {self.name}: {error}"
+                    f"invalid {key} for profile {self.name}: {error}"
                 ) from error
+            if key == "schedule":
+                self.next_run = next_run
+            else:
+                self.next_prune_run = next_run
 
     def is_defined(self, key):
         return self._keymap.get(key, key) in self._properties
 
     def inherit(self, profile):
         for key, value in profile._properties.items():
+            if key == "prune-schedule":
+                continue
             if key in _JOURNAL_OPTIONS and any(self.is_defined(option) for option in _JOURNAL_OPTIONS):
                 continue
             if not self.is_defined(key) and profile.is_defined(key):
                 self[key] = deepcopy(value)
         self._parents.append([profile.name, profile._parents])
 
-    def find_next_run(self, from_time=None):
-        if self.schedule:
+    def find_next_run(self, from_time=None, *, schedule=None):
+        schedule = self.schedule if schedule is None else schedule
+        if schedule:
             reference = from_time or datetime.now()
-            spec = _parse_schedule(self.schedule)
+            spec = _parse_schedule(schedule)
             if spec["kind"] == "hourly":
                 candidate = reference.replace(
                     minute=spec["minute"],
@@ -641,7 +656,7 @@ _TASK_CONTROL_ID = re.compile(r"[0-9a-f]{32}\Z")
 
 def _maintenance_fingerprint(task, action):
     value = json.dumps(
-        [task["repository"], action, task["retention-policy"],
+        [task["repository"], action, task["retention-policy"], task["prune-schedule"],
          [(key, task.is_defined(key), task[key]) for key in
           ("retention-host", "retention-paths", "retention-tags")]],
         ensure_ascii=True,
@@ -1098,6 +1113,12 @@ def _format_duration(seconds):
     return f"{seconds}s"
 
 
+def _config_fingerprint(config):
+    content = StringIO()
+    config.write(content)
+    return hashlib.sha256(content.getvalue().encode("utf-8")).digest()
+
+
 class _NoRedirectHandler(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, new_url):
         return None
@@ -1128,6 +1149,7 @@ class BaseHandler:
             logging.info(f"configuration loaded from file prestic.ini")
         else:
             self.config_source = None
+        self._loaded_config_fingerprint = _config_fingerprint(config) if self.config_source else None
 
         status.read(Path(PROG_HOME, "status.ini"))
 
@@ -1137,7 +1159,8 @@ class BaseHandler:
         self.profiles = {"default": Profile("default")}
         for name in config.sections():
             properties = {key: config.get(name, key) for key in config[name]
-                          if key not in _JOURNAL_OPTIONS}
+                          if key not in _JOURNAL_OPTIONS
+                          and (key != "prune-schedule" or key in config._sections[name])}
             # ConfigParser merges DEFAULT into section proxies; retain the
             # section's own option order before applying global defaults.
             local = journal_option(config._sections[name])
@@ -1354,6 +1377,16 @@ class ServiceHandler(BaseHandler):
 
         Thread(target=install, name="install-restic", daemon=True).start()
 
+    def _config_matches_loaded(self):
+        if not self.config_source or self._loaded_config_fingerprint is None:
+            return False
+        config = ConfigParser()
+        config.optionxform = lambda x: str(x) if x.startswith("env.") else x.lower()
+        try:
+            return bool(config.read(self.config_source)) and _config_fingerprint(config) == self._loaded_config_fingerprint
+        except (OSError, UnicodeError, ConfigParserError, ValueError):
+            return False
+
     def _set_active_process(self, process):
         lock = getattr(self, "_active_process_lock", None)
         if lock:
@@ -1435,7 +1468,7 @@ class ServiceHandler(BaseHandler):
             state = getattr(self, "state", None)
             section = state[task.name] if state is not None and state.has_section(task.name) else None
             if not (
-                group and section and isinstance(preview_token, str)
+                self._config_matches_loaded() and group and section and isinstance(preview_token, str)
                 and re.fullmatch(r"[0-9a-f]{64}", preview_token)
                 and section.get("maintenance_preview_status", "") == "success"
                 and section.get("maintenance_preview_token", "") == preview_token
@@ -1847,6 +1880,7 @@ class ServiceHandler(BaseHandler):
             if scheduler_event:
                 scheduler_event.clear()
             next_task = None
+            next_prune = None
             sleep_time = 60
             try:
                 if time.monotonic() >= next_log_rotation:
@@ -1861,20 +1895,26 @@ class ServiceHandler(BaseHandler):
                 for task in self.tasks:
                     if self._next_manual_task():
                         break
-                    if not task.next_run:
-                        continue
-                    scheduled_timestamps = _local_wall_timestamps(task.next_run)
-                    if not scheduled_timestamps:
-                        task.next_run = task.find_next_run(datetime.now())
-                        continue
-                    if scheduled_timestamps[0] <= time.time():
-                        self.run_scheduled_task(task)
-                    if not task.next_run:
-                        continue
-                    if not next_task:
-                        next_task = task
-                    elif task.next_run and next_task.next_run and task.next_run < next_task.next_run:
-                        next_task = task
+                    if task.next_run:
+                        scheduled_timestamps = _local_wall_timestamps(task.next_run)
+                        if not scheduled_timestamps:
+                            task.next_run = task.find_next_run(datetime.now())
+                        elif scheduled_timestamps[0] <= time.time():
+                            self.run_scheduled_task(task)
+                        if task.next_run and (not next_task or task.next_run < next_task.next_run):
+                            next_task = task
+                    if self._next_manual_task():
+                        break
+                    if task.next_prune_run and task["prune-schedule"]:
+                        timestamps = _local_wall_timestamps(task.next_prune_run)
+                        if not timestamps:
+                            task.next_prune_run = task.find_next_run(datetime.now(), schedule=task["prune-schedule"])
+                        elif timestamps[0] <= time.time():
+                            self.run_scheduled_prune(task)
+                        if task.next_prune_run:
+                            timestamps = _local_wall_timestamps(task.next_prune_run)
+                            if timestamps and (next_prune is None or timestamps[0] < next_prune[0]):
+                                next_prune = (timestamps[0], task)
 
                 self.check_stale_tasks()
 
@@ -1884,6 +1924,10 @@ class ServiceHandler(BaseHandler):
                     self.set_status(f"{next_task.name} will run {time_diff(next_task.next_run)}")
                 else:
                     self.set_status(f"no scheduled task")
+                if next_prune:
+                    sleep_time = min(sleep_time, max(0, next_prune[0] - time.time()))
+                    if next_task is None or next_prune[0] < next_timestamp:
+                        self.set_status(f"{next_prune[1].name} prune will run {time_diff(next_prune[1].next_prune_run)}")
 
             except Exception as e:
                 logging.error(f"service_loop crashed: {type(e).__name__} '{e}'")
@@ -1918,6 +1962,32 @@ class ServiceHandler(BaseHandler):
             self.run_task(task)
         finally:
             _reschedule_after_scheduled_run(task, scheduled_for, datetime.now())
+
+    def run_scheduled_prune(self, task):
+        scheduled_for = task.next_prune_run
+        schedule = task["prune-schedule"]
+        if not scheduled_for or not schedule:
+            return
+        timestamps = _local_wall_timestamps(scheduled_for)
+        now = time.time()
+        if timestamps and now < timestamps[0]:
+            return
+        task.next_prune_run = task.find_next_run(datetime.fromtimestamp(now), schedule=schedule)
+        if not timestamps or now - timestamps[0] > _PRUNE_SCHEDULE_WINDOW:
+            logging.info("Skipping overdue scheduled prune for %s", task.name)
+            return
+        if not self._config_matches_loaded():
+            self._record_maintenance_result(task, "maintenance_prune", "failed", "Configuration changed or is unavailable; restart the service.")
+            return
+        try:
+            self.run_task(task, action="scheduled-prune", authorized_schedule=schedule,
+                          scheduled_timestamp=timestamps[0])
+        finally:
+            current_schedule = task["prune-schedule"]
+            task.next_prune_run = (
+                task.find_next_run(datetime.now(), schedule=current_schedule)
+                if current_schedule else None
+            )
 
     def check_stale_tasks(self):
         now = time.time()
@@ -1959,7 +2029,7 @@ class ServiceHandler(BaseHandler):
             logging.error(f"webui error: {type(e).__name__} '{e}'")
             self.notify(str(e), "Webui couldn't start")
 
-    def run_task(self, task, action="run", *, queued=False):
+    def run_task(self, task, action="run", *, queued=False, authorized_schedule=None, scheduled_timestamp=None):
         task_finished = getattr(self, "_task_finished", None)
         if task_finished:
             task_finished.clear()
@@ -1981,6 +2051,28 @@ class ServiceHandler(BaseHandler):
         try:
             if action == "unlock":
                 self._run_unlock(task)
+            elif action == "scheduled-prune":
+                now = time.time()
+                try:
+                    group = _retention_group(task)
+                except ValueError:
+                    group = None
+                if (not authorized_schedule or task["prune-schedule"] != authorized_schedule
+                        or not self._config_matches_loaded()
+                        or not isinstance(scheduled_timestamp, (int, float))
+                        or not 0 <= now - scheduled_timestamp <= _PRUNE_SCHEDULE_WINDOW
+                        or not task["repository"] or not task["retention-policy"] or not group):
+                    self._record_maintenance_result(task, "maintenance_prune", "failed", "Scheduled prune is not authorized or its configuration is incomplete.")
+                else:
+                    self._run_maintenance(task, "maintenance-preview", automatic=True)
+                    section = self.state[task.name]
+                    token = section.get("maintenance_preview_token", "")
+                    if section.get("maintenance_preview_status", "") == "success" and token:
+                        self._run_maintenance(task, "maintenance-prune", preview_token=token,
+                                              automatic=True, authorized_schedule=authorized_schedule)
+                    else:
+                        result = "cancelled" if self.cancel_event.is_set() or self._task_cancel_event.is_set() else "failed"
+                        self._record_maintenance_result(task, "maintenance_prune", result, "Scheduled preview did not complete successfully.")
             elif action in {"maintenance-check", "maintenance-prune", "maintenance-preview"}:
                 if action == "maintenance-prune" and (
                     not queued or guard is None or not self._maintenance_guard_matches(task, *guard)
@@ -1997,6 +2089,7 @@ class ServiceHandler(BaseHandler):
                     "unlock": "unlock_log_file",
                     "maintenance-check": "maintenance_check_log_file",
                     "maintenance-prune": "maintenance_prune_log_file",
+                    "scheduled-prune": "maintenance_prune_log_file",
                     "maintenance-preview": "maintenance_preview_log_file",
                 }.get(action, "log_file")
                 preserve = state[task.name].get(field, "", raw=True)
@@ -2030,16 +2123,20 @@ class ServiceHandler(BaseHandler):
             f"{operation}_finished": now, f"{operation}_exit_code": "",
             f"{operation}_log_file": log_file.name,
         })
+        self.set_status(f"{operation} for {task.name}: {result}")
+        if task["notifications"]:
+            self.notify(f"{operation.replace('_', ' ').title()} for {task.name}: {result}")
 
-    def _run_maintenance(self, task, action, *, preview_token=None):
+    def _run_maintenance(self, task, action, *, preview_token=None, automatic=False, authorized_schedule=None):
         if action == "maintenance-check":
             self._run_repository_operation(task, "maintenance_check", ["check"])
         elif action == "maintenance-prune":
             fingerprint = _maintenance_fingerprint(task, "maintenance-prune")
-            if not self._maintenance_guard_matches(task, action, fingerprint, preview_token):
+            if (automatic and (not authorized_schedule or task["prune-schedule"] != authorized_schedule)
+                    or not self._maintenance_guard_matches(task, action, fingerprint, preview_token)):
                 self._record_maintenance_result(task, "maintenance_prune", "failed", "Confirmed preview is no longer valid.")
                 return
-            self._run_maintenance(task, "maintenance-preview")
+            self._run_maintenance(task, "maintenance-preview", automatic=True)
             section = self.state[task.name]
             current_token = section.get("maintenance_preview_token", "")
             try:
@@ -2050,6 +2147,8 @@ class ServiceHandler(BaseHandler):
                 section.get("maintenance_preview_status", "") == "success"
                 and current_token == preview_token
                 and fingerprint == _maintenance_fingerprint(task, "maintenance-prune")
+                and (not automatic or task["prune-schedule"] == authorized_schedule)
+                and self._config_matches_loaded()
                 and isinstance(removals, list)
                 and len(removals) <= 256
                 and all(isinstance(item, str) and re.fullmatch(r"[0-9a-f]{64}", item) for item in removals)
@@ -2072,12 +2171,12 @@ class ServiceHandler(BaseHandler):
             if group:
                 command.extend(["--json", "--group-by", "host,paths,tags", f"--host={group[0]}"])
             self._run_repository_operation(
-                task, action.replace("-", "_"), command, preview_group=group,
+                task, action.replace("-", "_"), command, preview_group=group, notify=not automatic,
             )
         else:
             raise ValueError(f"unsupported maintenance action: {action}")
 
-    def _run_repository_operation(self, task, operation, command, *, preview_group=None):
+    def _run_repository_operation(self, task, operation, command, *, preview_group=None, notify=True):
         log_file = Path(
             PROG_HOME, "logs",
             f"{urllib.parse.quote(task.name, safe='')}-{operation}-{uuid.uuid4().hex}.txt",
@@ -2174,7 +2273,7 @@ class ServiceHandler(BaseHandler):
                 **preview_values,
             })
             self.set_status(f"{operation} for {task.name}: {result}")
-            if task["notifications"]:
+            if notify and task["notifications"]:
                 self.notify(f"{operation.replace('_', ' ').title()} for {task.name}: {result}")
 
     def _run_task(self, task):
