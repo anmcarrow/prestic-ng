@@ -17,7 +17,8 @@ permissions:
   contents: read
 
 jobs:
-  ci-triage-tests:
+  test-ubuntu:
+    name: test (ubuntu-latest, Python 3.12 and 3.13)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -32,15 +33,25 @@ jobs:
           enable-cache: false
       - run: uv sync --locked --project .github/ci-triage
       - run: uv run --locked --project .github/ci-triage python -B -m unittest discover -s tests -p test_ci_triage.py -q
+      - run: uv sync --locked --python "3.12"
+      - run: uv run --locked --python "3.12" python -B -m unittest discover -s tests -q
+      - name: Install and run Restic through CLI (Python 3.12)
+        run: uv run --locked --python "3.12" python -B scripts/ci-restic-install-smoke.py
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.13"
+      - run: uv sync --locked --python "3.13"
+      - run: uv run --locked --python "3.13" python -B -m unittest discover -s tests -q
+      - name: Install and run Restic through CLI (Python 3.13)
+        run: uv run --locked --python "3.13" python -B scripts/ci-restic-install-smoke.py
 
   test:
+    needs: test-ubuntu
     strategy:
       fail-fast: false
       matrix:
-        # Restore windows-latest after CI triage development.
-        os: [ubuntu-latest]
         python: ["3.12", "3.13"]
-    runs-on: ${{ matrix.os }}
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -57,10 +68,9 @@ jobs:
       - name: Install and run Restic through CLI
         run: uv run --locked --python "${{ matrix.python }}" python -B scripts/ci-restic-install-smoke.py
 
-  # Temporarily disable non-Ubuntu platforms during CI triage development.
   # Test both versions in one job to reduce concurrent macOS runner demand.
   test-macos:
-    if: ${{ false }}
+    needs: test-ubuntu
     name: test (macos-26-intel, Python 3.12 and 3.13)
     runs-on: macos-26-intel
     steps:
@@ -85,7 +95,7 @@ jobs:
         run: uv run --locked --python "3.13" python -B scripts/ci-restic-install-smoke.py
 
   freebsd:
-    if: ${{ false }}
+    needs: test-ubuntu
     runs-on: ubuntu-latest
     name: FreeBSD 14.3 (${{ matrix.name }})
     strategy:
@@ -116,7 +126,7 @@ jobs:
             sh scripts/ci-freebsd-service.sh /tmp/prestic-ci-venv/bin/python
 
   amazon-linux:
-    if: ${{ false }}
+    needs: test-ubuntu
     name: Amazon Linux 2023 (${{ matrix.name }})
     runs-on: ${{ matrix.runner }}
     strategy:
