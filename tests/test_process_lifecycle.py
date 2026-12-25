@@ -170,6 +170,113 @@ prune-schedule = weekly at 03:00
         self.assertEqual(explicit["prune-schedule"], "weekly at 03:00")
         self.assertEqual(explicit.next_prune_run, previous)
 
+    def test_check_options_are_explicit_and_subset_supports_percent(self):
+        config = """\
+[DEFAULT]
+check-schedule = daily at 01:00
+check-notification-events = metadata-failed
+[parent]
+repository = /repo
+command = backup
+check-schedule = daily at 02:00
+check-data-schedule = daily at 03:00
+check-data-subset = 5%
+check-notification-events = data-failed
+[child]
+inherit = parent
+"""
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary, "config.ini")
+            path.write_text(config, encoding="utf-8")
+            handler = BaseHandler(path)
+        child = handler.profiles["child"]
+        self.assertEqual(child["check-data-subset"], "5%")
+        self.assertIsNone(child["check-schedule"])
+        self.assertIsNone(child["check-data-schedule"])
+        self.assertEqual(child["check-notification-events"], [])
+        self.assertEqual(handler.profiles["parent"]["check-notification-events"], ["data-failed"])
+        for value in ("0", "0%", "101%", "2/1", "1/0", "-1", "5%%", "1 MB", "--read-data"):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                self.make_task(**{"check-data-subset": value})
+        for value in ("1/5", "0.5%", "100%", "10M", "100"):
+            self.assertEqual(self.make_task(**{"check-data-subset": value})["check-data-subset"], value)
+        with self.assertRaises(ValueError):
+            self.make_task(**{"check-notification-events": "error"})
+
+    def test_checks_record_separate_history_without_changing_backup(self):
+        handler = self.make_handler()
+        handler._task_cancel_event = Event()
+        handler.send_external_notifications = Mock()
+        handler.state.read_dict({"backup": {"last_successful_backup": "123", "run_history": "[]"}})
+        task = self.make_task(**{"repository": "/repo", "check-data-subset": "5%"})
+        task.run = Mock(side_effect=[
+            SimpleNamespace(poll=lambda: 0, wait=lambda: 0),
+            SimpleNamespace(poll=lambda: 0, wait=lambda: 1),
+        ])
+        handler.run_task(task, action="maintenance-check")
+        handler.run_task(task, action="maintenance-check-data")
+        state = handler.state["backup"]
+        self.assertEqual(json.loads(state["maintenance_check_history"])[-1]["status"], "success")
+        self.assertEqual(json.loads(state["maintenance_check_data_history"])[-1]["status"], "failed")
+        self.assertEqual(state["last_successful_backup"], "123")
+        self.assertEqual(state["run_history"], "[]")
+        self.assertEqual(task.run.call_args_list[1].args[0], ["check", "--read-data-subset", "5%"])
+        handler.send_external_notifications.assert_not_called()
+        task["check-notification-events"] = "data-failed"
+        handler._notify_check_result(task, "maintenance_check_data", "failed")
+        handler.send_external_notifications.assert_called_once_with(
+            task, "data-failed", "Repository data check: failed", events=["data-failed"]
+        )
+        handler._config_matches_loaded.return_value = False
+        handler._notify_check_result(task, "maintenance_check_data", "failed")
+        self.assertEqual(handler.send_external_notifications.call_count, 1)
+
+    def test_check_schedules_skip_late_runs_and_missing_subset(self):
+        handler = self.make_handler()
+        handler.run_task = Mock()
+        task = self.make_task(**{
+            "repository": "/repo", "check-schedule": "daily at 01:00",
+            "check-data-schedule": "daily at 02:00",
+        })
+        now = float(int(time.time()))
+        with patch("prestic.prestic.time.time", return_value=now):
+            task.next_check_run = datetime.fromtimestamp(now - 60)
+            handler.run_scheduled_check(task, "check-schedule")
+            handler.run_task.assert_called_once_with(task, action="maintenance-check")
+            handler.run_task.reset_mock()
+            task.next_check_run = datetime.fromtimestamp(now - 61)
+            handler.run_scheduled_check(task, "check-schedule")
+            handler.run_task.assert_not_called()
+            task.next_check_data_run = datetime.fromtimestamp(now)
+            handler.run_scheduled_check(task, "check-data-schedule")
+            handler.run_task.assert_not_called()
+            self.assertEqual(handler.state["backup"]["maintenance_check_data_status"], "failed")
+            self.assertGreater(task.next_check_data_run.timestamp(), now)
+            task["check-data-subset"] = "1/10"
+            task.next_check_data_run = datetime.fromtimestamp(now)
+            handler.run_scheduled_check(task, "check-data-schedule")
+            handler.run_task.assert_called_once_with(task, action="maintenance-check-data")
+
+    def test_scheduler_runs_checks_without_backup_schedule(self):
+        handler = self.make_handler()
+        task = self.make_task(**{"repository": "/repo", "check-schedule": "daily at 01:00"})
+        task.next_check_run = datetime.fromtimestamp(int(time.time()) - 1)
+        handler.tasks = [task]
+        handler.running = True
+        handler._scheduler_event = SimpleNamespace(clear=Mock(), wait=Mock())
+        handler._next_manual_task = Mock(return_value=None)
+        handler.check_stale_tasks = Mock()
+
+        def finish(selected, schedule):
+            self.assertIs(selected, task)
+            self.assertEqual(schedule, "check-schedule")
+            selected.next_check_run = None
+            handler.running = False
+
+        handler.run_scheduled_check = Mock(side_effect=finish)
+        handler.proc_scheduler()
+        handler.run_scheduled_check.assert_called_once_with(task, "check-schedule")
+
     def test_pruning_rejects_changed_or_missing_configuration_file(self):
         config = ("[backup]\nrepository = /repo\ncommand = backup\nnotifications = false\n"
                   "retention-policy = --keep-last 1\nretention-host = host\n"
@@ -431,9 +538,16 @@ prune-schedule = weekly at 03:00
                 "repository": str(root / "repo"),
                 "password": "synthetic-test-password",
                 "retention-policy": "--keep-last 1",
+                "check-data-subset": "100%",
             })
             handler.tasks = [task]
             with patch.dict(os.environ, env, clear=True), patch("prestic.prestic.PROG_HOME", root / "state"):
+                handler.run_task(task, action="maintenance-check")
+                handler.run_task(task, action="maintenance-check-data")
+                self.assertEqual(handler.state["backup"]["maintenance_check_status"], "success")
+                self.assertEqual(handler.state["backup"]["maintenance_check_data_status"], "success")
+                self.assertNotIn("last_successful_backup", handler.state["backup"])
+                self.assertEqual(before, {item["id"] for item in json.loads(invoke("snapshots", "--json"))})
                 handler.run_task(task, action="maintenance-preview")
                 state = handler.state["backup"]
                 self.assertEqual(state["maintenance_preview_status"], "success")

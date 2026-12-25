@@ -45,6 +45,27 @@ class NotificationTests(unittest.TestCase):
         self.assertEqual(opener.open.call_args.kwargs["timeout"], 4)
         build_opener.assert_called_once_with(_NoRedirectHandler)
 
+    def test_check_webhook_requires_separate_opt_in_and_contains_no_output(self):
+        handler = self.make_handler()
+        handler._config_matches_loaded = Mock(return_value=True)
+        task = Profile("backup", {
+            "notification-events": "error",
+            "webhook-url": "http://127.0.0.1:8000/hook",
+        })
+        response = MagicMock()
+        response.status = 202
+        opener = MagicMock()
+        opener.open.return_value.__enter__.return_value = response
+        with patch("prestic.prestic.build_opener", return_value=opener):
+            handler._notify_check_result(task, "maintenance_check", "failed")
+            opener.open.assert_not_called()
+            task["check-notification-events"] = "metadata-failed"
+            handler._notify_check_result(task, "maintenance_check", "failed")
+        request = opener.open.call_args.args[0]
+        payload = json.loads(request.data)
+        self.assertEqual(payload["event"], "metadata-failed")
+        self.assertEqual(payload["message"], "Repository metadata check: failed")
+
     def test_smtp_uses_keyring_and_tls_by_default(self):
         handler = self.make_handler()
         task = Profile(
