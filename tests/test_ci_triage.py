@@ -58,6 +58,10 @@ class CITriageTests(unittest.TestCase):
         self.pr["user"]["login"] = "github-actions[bot]"
         self.event["workflow_run"]["head_branch"] = self.pr["head"]["ref"] = "automation/python-3.14"
         self.assertTrue(triage.eligible(self.event, self.pr))
+        self.event["workflow_run"]["event"] = "dynamic"
+        self.assertTrue(triage.eligible(self.event, self.pr))
+        self.event["workflow_run"]["event"] = "workflow_dispatch"
+        self.assertTrue(triage.eligible(self.event, self.pr))
         self.event["workflow_run"]["event"] = "push"
         self.assertFalse(triage.eligible(self.event, self.pr))
 

@@ -56,13 +56,14 @@ def eligible(event, pr):
     repository = event["repository"]["full_name"]
     branch = run.get("head_branch") or ""
     author = pr.get("user", {}).get("login")
+    run_event = run.get("event")
     valid_author = (
         author == "dependabot[bot]" and branch.startswith("dependabot/")
         or author == "github-actions[bot]" and re.fullmatch(r"automation/python-3\.[0-9]+", branch)
     )
     head = pr.get("head", {})
     return bool(
-        run.get("event") == "pull_request"
+        run_event in {"pull_request", "dynamic", "workflow_dispatch"}
         and run.get("conclusion") == "failure"
         and run.get("name") in WORKFLOWS
         and isinstance(run.get("head_sha"), str)
@@ -131,9 +132,6 @@ def write_outputs(**values):
 def gather(event):
     repo = event["repository"]["full_name"]
     run = event["workflow_run"]
-    if run.get("event") != "pull_request":
-        print("gather: eligible=false; reason=not_pull_request")
-        return None
     if run.get("conclusion") != "failure":
         print("gather: eligible=false; reason=not_failed")
         return None
