@@ -255,9 +255,35 @@ class CITriageTests(unittest.TestCase):
         ci_workflow = workflow.with_name("ci.yml")
         ci_jobs = yaml.safe_load(ci_workflow.read_text(encoding="utf-8"))["jobs"]
         self.assertNotIn("ci-triage-direct", ci_jobs)
-        self.assertEqual(ci_jobs["test"]["strategy"]["matrix"]["os"], ["ubuntu-latest"])
-        for job in ("test-macos", "freebsd", "amazon-linux"):
-            self.assertEqual(ci_jobs[job]["if"], "${{ false }}")
+
+    def test_platform_tests_wait_for_single_ubuntu_gate(self):
+        try:
+            import yaml
+        except ImportError:
+            self.skipTest("YAML parser is installed with CI triage dependencies")
+
+        workflow = Path(__file__).resolve().parents[1] / ".github" / "workflows" / "ci.yml"
+        jobs = yaml.safe_load(workflow.read_text(encoding="utf-8"))["jobs"]
+        ubuntu = jobs["test-ubuntu"]
+        self.assertEqual(ubuntu["runs-on"], "ubuntu-latest")
+        self.assertNotIn("matrix", ubuntu.get("strategy", {}))
+        python_versions = [
+            step["with"]["python-version"] for step in ubuntu["steps"]
+            if step.get("uses", "").startswith("actions/setup-python@")
+        ]
+        self.assertEqual(python_versions, ["3.12", "3.13"])
+        commands = [step["run"] for step in ubuntu["steps"] if "run" in step]
+        self.assertTrue(any("test_ci_triage.py" in command for command in commands))
+        for version in python_versions:
+            self.assertTrue(any(f'--python "{version}"' in command and "unittest discover" in command
+                                for command in commands))
+            self.assertTrue(any(f'--python "{version}"' in command and "ci-restic-install-smoke.py" in command
+                                for command in commands))
+        self.assertEqual(jobs["test"]["runs-on"], "windows-latest")
+        for name in ("test", "test-macos", "freebsd", "amazon-linux"):
+            with self.subTest(job=name):
+                self.assertEqual(jobs[name]["needs"], "test-ubuntu")
+                self.assertNotIn("if", jobs[name])
 
     def test_graph_uses_only_validated_metadata(self):
         try:
