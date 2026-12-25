@@ -228,7 +228,30 @@ def publish(event, number, sha, actions):
 
 def main():
     command = sys.argv[1]
-    if command == "gather":
+    if command == "direct":
+        with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as stream:
+            pr_event = json.load(stream)
+        pr = pr_event["pull_request"]
+        event = {
+            "repository": pr_event["repository"],
+            "workflow_run": {
+                "id": int(os.environ["GITHUB_RUN_ID"]),
+                "run_attempt": int(os.environ.get("GITHUB_RUN_ATTEMPT", "1")),
+                "name": "Tests",
+                "event": "pull_request",
+                "conclusion": "failure",
+                "head_sha": pr["head"]["sha"],
+                "head_branch": pr["head"]["ref"],
+                "head_repository": pr["head"]["repo"],
+            },
+        }
+        result = gather(event)
+        if result is None:
+            print("direct: eligible=false")
+            return 0
+        actions = advise(result["metadata"])
+        publish(event, result["number"], result["sha"], actions)
+    elif command == "gather":
         with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as stream:
             result = gather(json.load(stream))
         if result is None:
