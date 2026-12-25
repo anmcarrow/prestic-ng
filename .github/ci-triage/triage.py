@@ -35,8 +35,12 @@ def api(path, *, data=None):
         },
         method="POST" if data is not None else "GET",
     )
-    with urllib.request.urlopen(request, timeout=30) as response:
-        return json.load(response)
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            return json.load(response)
+    except urllib.error.HTTPError as error:
+        body = error.read(4_096).decode("utf-8", "replace")
+        raise RuntimeError(f"GitHub API HTTP {error.code}: {body}") from None
 
 
 def github_pages(path, key=None):
