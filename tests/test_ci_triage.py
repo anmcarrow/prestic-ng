@@ -3,6 +3,7 @@ import json
 import unittest
 import tempfile
 import os
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -106,6 +107,15 @@ class CITriageTests(unittest.TestCase):
         with self.assertRaises(TimeoutError):
             triage.invoke_with_timeout(slow_call, timeout_seconds=0.05)
 
+    def test_advise_command_uses_fallback_on_timeout(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "output"
+            env = {"TRIAGE_METADATA": '{"workflow":"tests","stages":["tests"]}', "GITHUB_OUTPUT": str(output)}
+            with patch.dict(os.environ, env), patch.object(sys, "argv", ["triage.py", "advise"]):
+                with patch.object(triage, "advise", side_effect=TimeoutError):
+                    triage.main()
+            self.assertEqual(output.read_text(encoding="utf-8"), 'actions=["inspect_logs","environment"]\n')
+
     def test_generate_source_patch_rejects_environment_and_security(self):
         with patch.object(triage, "changed_source_files") as changed:
             self.assertIsNone(triage.generate_source_patch(
@@ -136,6 +146,19 @@ class CITriageTests(unittest.TestCase):
         with patch.object(triage, "api", return_value=self.pr), self.assertRaises(ValueError):
             triage.publish(self.event, 7, self.sha, actions)
 
+    def test_agent_publish_rechecks_current_pr_and_sha(self):
+        with patch.object(triage, "api", return_value=self.pr):
+            self.assertEqual(triage.check_agent_pr(self.event, 7, self.sha), self.pr["head"]["ref"])
+            with self.assertRaises(ValueError):
+                triage.check_agent_pr(self.event, 7, "b" * 40)
+            self.pr["head"]["sha"] = "b" * 40
+            with self.assertRaises(ValueError):
+                triage.check_agent_pr(self.event, 7, self.sha)
+            self.pr["head"]["sha"] = self.sha
+            self.pr["state"] = "closed"
+            with self.assertRaises(ValueError):
+                triage.check_agent_pr(self.event, 7, self.sha)
+
     def test_rejects_untrusted_model_output(self):
         for actions in ([], ["execute arbitrary command"], ["tests\n@someone"], ["tests"] * 5):
             with self.subTest(actions=actions), self.assertRaises(ValueError):
@@ -152,6 +175,8 @@ class CITriageTests(unittest.TestCase):
             {"summary": "Bad", "files": [{"path": ".github/workflows/ci.yml", "content": "x"}]},
             {"summary": "Bad", "files": [{"path": "../prestic/prestic.py", "content": "x"}]},
             {"summary": "Bad", "files": [{"path": "prestic/other.txt", "content": "x"}]},
+            {"summary": "Bad", "files": [{"path": "prestic/a\nother.py", "content": "x"}]},
+            {"summary": "Bad", "files": [{"path": "prestic/./other.py", "content": "x"}]},
         ):
             with self.subTest(path=invalid["files"][0]["path"]), self.assertRaises(ValueError):
                 triage.validate_source_patch(invalid)
@@ -166,6 +191,73 @@ class CITriageTests(unittest.TestCase):
                 self.assertEqual(Path("prestic/prestic.py").read_text(encoding="utf-8"), "print('fixed')\n")
             finally:
                 os.chdir(previous)
+
+    @unittest.skipIf(os.name == "nt", "Creating symlinks may require elevated Windows privileges")
+    def test_source_patch_rejects_symlinks_within_repository(self):
+        with tempfile.TemporaryDirectory() as directory:
+            previous = os.getcwd()
+            os.chdir(directory)
+            try:
+                Path("prestic").mkdir()
+                Path("outside.py").write_text("unchanged", encoding="utf-8")
+                Path("prestic/link.py").symlink_to("../outside.py")
+                path = Path("patch.json")
+                path.write_text(json.dumps({
+                    "summary": "Bad",
+                    "files": [{"path": "prestic/link.py", "content": "changed"}],
+                }), encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    triage.apply_source_patch(path)
+                self.assertEqual(Path("outside.py").read_text(encoding="utf-8"), "unchanged")
+            finally:
+                os.chdir(previous)
+
+    def test_agent_tests_and_publishes_same_source_revision(self):
+        try:
+            import yaml
+        except ImportError:
+            self.skipTest("YAML parser is installed with CI triage dependencies")
+
+        workflow = Path(__file__).resolve().parents[1] / ".github" / "workflows" / "ci-triage.yml"
+        jobs = yaml.safe_load(workflow.read_text(encoding="utf-8"))["jobs"]
+        self.assertIn("gather", jobs["agent-test"]["needs"])
+        for name in ("agent-test", "agent-publish"):
+            with self.subTest(job=name):
+                steps = jobs[name]["steps"]
+                checkouts = [step["with"] for step in steps if step.get("uses", "").startswith("actions/checkout@")]
+                self.assertEqual(
+                    [(checkout["path"], checkout["ref"]) for checkout in checkouts],
+                    [("trusted", "${{ github.sha }}"), ("source", "${{ needs.gather.outputs.sha }}")],
+                )
+                self.assertTrue(all(checkout["persist-credentials"] is False for checkout in checkouts))
+                download = next(step for step in steps if step.get("uses", "").startswith("actions/download-artifact@"))
+                self.assertEqual(download["with"]["name"], "ci-source-patch")
+                apply = next(step for step in steps if "apply-patch" in step.get("run", ""))
+                self.assertEqual(apply["working-directory"], "source")
+                self.assertIn('PATCH_FILE="$GITHUB_WORKSPACE/agent-patch.json"', apply["run"])
+                self.assertIn('python3 -I -B "$GITHUB_WORKSPACE/trusted/.github/ci-triage/triage.py" apply-patch', apply["run"])
+                self.assertIn("sha256sum -c -", apply["run"])
+        self.assertIn("agent-generate", jobs["agent-publish"]["needs"])
+        publisher = jobs["agent-publish"]
+        self.assertEqual(publisher["environment"], "ci-triage")
+        self.assertNotIn("write", jobs["agent-test"]["permissions"].values())
+        self.assertEqual(publisher["permissions"], {"contents": "write", "pull-requests": "write"})
+        self.assertEqual(sum("check-agent-pr" in step.get("run", "") for step in publisher["steps"]), 2)
+        self.assertTrue(all(
+            step.get("env", {}).get("GH_TOKEN", "${{ github.token }}") == "${{ github.token }}"
+            for step in publisher["steps"]
+        ))
+        for name in ("advise", "agent-generate", "publish"):
+            self.assertEqual(jobs[name]["environment"], "ci-triage")
+        for name in ("advise", "agent-generate"):
+            model_step = next(step for step in jobs[name]["steps"] if "OPENROUTER_API_KEY" in step.get("env", {}))
+            self.assertEqual(model_step["env"]["OPENROUTER_API_KEY"], "${{ secrets.CI_TRIAGE_OPENROUTER_KEY }}")
+        ci_workflow = workflow.with_name("ci.yml")
+        ci_jobs = yaml.safe_load(ci_workflow.read_text(encoding="utf-8"))["jobs"]
+        self.assertNotIn("ci-triage-direct", ci_jobs)
+        self.assertEqual(ci_jobs["test"]["strategy"]["matrix"]["os"], ["ubuntu-latest"])
+        for job in ("test-macos", "freebsd", "amazon-linux"):
+            self.assertEqual(ci_jobs[job]["if"], "${{ false }}")
 
     def test_graph_uses_only_validated_metadata(self):
         try:
