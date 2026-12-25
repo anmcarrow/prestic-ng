@@ -18,6 +18,8 @@ from prestic.prestic import (
     ServiceHandler,
     _maintenance_fingerprint,
     _open_private_text,
+    _retention_group,
+    _render_retention_group_preview,
     _terminate_process_tree,
     read_task_control_result,
     request_task_control,
@@ -114,6 +116,30 @@ class ProcessLifecycleTests(unittest.TestCase):
             child["retention-policy"] = "--keep-last 0"
         self.assertEqual(child["retention-policy"], ["--keep-daily", "7", "--keep-weekly", "4"])
 
+    def test_retention_group_requires_explicit_complete_exact_configuration(self):
+        task = self.make_task()
+        self.assertIsNone(_retention_group(task))
+        task["retention-host"] = "host"
+        with self.assertRaises(ValueError):
+            _retention_group(task)
+        task["retention-paths"] = '"/one path" /two'
+        task["retention-tags"] = ""
+        self.assertEqual(_retention_group(task), ("host", ["/one path", "/two"], []))
+        task["retention-tags"] = "tag tag"
+        with self.assertRaises(ValueError):
+            _retention_group(task)
+
+    def test_group_preview_rejects_invalid_restic_output(self):
+        from io import StringIO
+
+        with self.assertRaises(ValueError):
+            _render_retention_group_preview(StringIO('[{"paths":[null]}]'), ("host", ["/a"], []))
+        with self.assertRaises(ValueError):
+            _render_retention_group_preview(
+                StringIO('[{"host":"host","paths":["/a"],"remove":[{"id":"invalid"}]}]'),
+                ("host", ["/a"], []),
+            )
+
     def test_maintenance_runs_on_selected_profile_without_changing_backup_state(self):
         handler = self.make_handler()
         handler._task_cancel_event = Event()
@@ -163,6 +189,9 @@ class ProcessLifecycleTests(unittest.TestCase):
             source = root / "source"
             source.mkdir()
             (source / "file").write_text("synthetic", encoding="utf-8")
+            extra = root / "extra"
+            extra.mkdir()
+            (extra / "file").write_text("synthetic", encoding="utf-8")
             env = {
                 "PATH": os.environ.get("PATH", os.defpath),
                 "HOME": temporary,
@@ -177,10 +206,15 @@ class ProcessLifecycleTests(unittest.TestCase):
                 ).stdout
 
             invoke("init")
-            for host in ("synthetic-a", "synthetic-b"):
+            for host, tag in (("synthetic-a", "green"), ("synthetic-a", ""), ("synthetic-b", "green")):
                 for day in ("01", "02"):
-                    invoke("backup", str(source), "--host", host, "--time", f"2025-01-{day} 12:00:00")
-            before = {item["id"] for item in json.loads(invoke("snapshots", "--json"))}
+                    flags = ["--tag", tag] if tag else []
+                    invoke("backup", str(source), "--host", host, *flags, "--time", f"2025-01-{day} 12:00:00")
+            for day in ("01", "02"):
+                invoke("backup", str(source), str(extra), "--host", "synthetic-a",
+                       "--tag", "green", "--time", f"2025-01-{day} 12:00:00")
+            snapshots = json.loads(invoke("snapshots", "--json"))
+            before = {item["id"] for item in snapshots}
             handler = self.make_handler()
             handler._task_cancel_event = Event()
             task = self.make_task(**{
@@ -190,12 +224,28 @@ class ProcessLifecycleTests(unittest.TestCase):
             })
             with patch.dict(os.environ, env, clear=True), patch("prestic.prestic.PROG_HOME", root / "state"):
                 handler.run_task(task, action="maintenance-preview")
-            state = handler.state["backup"]
-            self.assertEqual(state["maintenance_preview_status"], "success")
-            log = (root / "state" / "logs" / state["maintenance_preview_log_file"]).read_text()
-            self.assertIn("remove", log.lower())
+                state = handler.state["backup"]
+                self.assertEqual(state["maintenance_preview_status"], "success")
+                log = (root / "state" / "logs" / state["maintenance_preview_log_file"]).read_text()
+                self.assertIn("remove", log.lower())
+                task["retention-host"] = "synthetic-a"
+                task["retention-paths"] = [str(source)]
+                for tag in ("green", ""):
+                    task["retention-tags"] = tag
+                    handler.run_task(task, action="maintenance-preview")
+                    self.assertEqual(state["maintenance_preview_status"], "success")
+                    log = (root / "state" / "logs" / state["maintenance_preview_log_file"]).read_text()
+                    expected = {
+                        item["id"] for item in snapshots
+                        if item["hostname"] == "synthetic-a" and (item.get("tags") or []) == ([tag] if tag else [])
+                        and item["paths"] == [str(source)]
+                    }
+                    self.assertEqual(len(expected), 2)
+                    for snapshot_id in before:
+                        self.assertEqual(snapshot_id in log, snapshot_id in expected)
+                    self.assertIn("Remove: 1", log)
             after = {item["id"] for item in json.loads(invoke("snapshots", "--json"))}
-            self.assertEqual(len(before), 4)
+            self.assertEqual(len(before), 8)
             self.assertEqual(before, after)
 
     def test_journal_rotation_runs_after_failed_backup_and_unlock(self):
@@ -576,6 +626,8 @@ class ProcessLifecycleTests(unittest.TestCase):
             self.assertEqual(handler._next_manual_task(), (backup, "maintenance-preview"))
             backup["retention-policy"] = "--keep-last 1"
             self.assertIsNone(handler._next_manual_task())
+            backup["retention-host"] = "host"
+            self.assertFalse(submit("maintenance-preview")["success"])
 
     def test_manual_run_waits_for_current_task_and_deduplicates(self):
         handler = self.make_handler()

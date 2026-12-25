@@ -177,6 +177,64 @@ def _retention_args(policy):
     return arguments
 
 
+def _retention_group(task):
+    keys = ("retention-host", "retention-paths", "retention-tags")
+    defined = [task.is_defined(key) for key in keys]
+    if not any(defined):
+        return None
+    if not all(defined):
+        raise ValueError("Retention group requires host, paths, and tags (which may be empty)")
+    host, paths, tags = (task[key] for key in keys)
+    if not isinstance(host, str) or not host.strip():
+        raise ValueError("Retention group host must not be empty")
+    for label, items in (("paths", paths), ("tags", tags)):
+        if not isinstance(items, list) or any(not isinstance(item, str) or not item for item in items):
+            raise ValueError(f"Invalid retention group {label}")
+        if len(set(items)) != len(items):
+            raise ValueError(f"Duplicate retention group {label}")
+    if not paths:
+        raise ValueError("Retention group paths must not be empty")
+    return host, sorted(paths), sorted(tags)
+
+
+def _render_retention_group_preview(output, group):
+    entries = json.load(output)
+    if not isinstance(entries, list):
+        raise ValueError("Invalid Restic preview")
+    host, paths, tags = group
+    matching = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            raise ValueError("Invalid Restic preview group")
+        entry_paths, entry_tags = entry.get("paths"), entry.get("tags") or []
+        if (not isinstance(entry_paths, list) or not isinstance(entry_tags, list)
+                or any(not isinstance(item, str) for item in [*entry_paths, *entry_tags])):
+            raise ValueError("Invalid Restic preview group")
+        if entry.get("host") == host and sorted(entry_paths) == paths and sorted(entry_tags) == tags:
+            matching.append(entry)
+    if len(matching) > 1:
+        raise ValueError("Multiple matching Restic preview groups")
+    lines = [
+        "Retention preview for exact snapshot group",
+        f"Host: {json.dumps(host, ensure_ascii=True)}",
+        f"Paths: {json.dumps(paths, ensure_ascii=True)}",
+        f"Tags: {json.dumps(tags, ensure_ascii=True)}",
+    ]
+    if not matching:
+        return "\n".join([*lines, "No matching snapshots.", ""])
+    for key in ("keep", "remove"):
+        snapshots = matching[0].get(key) or []
+        if not isinstance(snapshots, list):
+            raise ValueError("Invalid Restic preview snapshots")
+        lines.append(f"{key.title()}: {len(snapshots)}")
+        for snapshot in snapshots:
+            if (not isinstance(snapshot, dict) or not isinstance(snapshot.get("id"), str)
+                    or not re.fullmatch(r"[0-9a-f]{64}", snapshot["id"])):
+                raise ValueError("Invalid Restic preview snapshot")
+            lines.append(f"  {snapshot['id']}")
+    return "\n".join([*lines, ""])
+
+
 if sys.platform == "win32" and os.getenv("APPDATA") and Path(os.environ["APPDATA"]).exists():
     _DEFAULT_PROG_HOME = Path(os.environ["APPDATA"]).joinpath(PROG_NAME)
 else:
@@ -198,6 +256,9 @@ class Profile:
         ("command", "list", None, []),
         ("args", "list", None, []),
         ("retention-policy", "list", None, []),
+        ("retention-host", "str", None, None),
+        ("retention-paths", "list", None, []),
+        ("retention-tags", "list", None, []),
         ("keep_journals", "journal-duration", None, None),
         ("last_journals", "journal-count", None, None),
         ("prune-logs-after", "journal-days", None, None),
@@ -557,7 +618,9 @@ _TASK_CONTROL_ID = re.compile(r"[0-9a-f]{32}\Z")
 
 def _maintenance_fingerprint(task, action):
     value = json.dumps(
-        [task["repository"], action, task["retention-policy"]],
+        [task["repository"], action, task["retention-policy"],
+         [(key, task.is_defined(key), task[key]) for key in
+          ("retention-host", "retention-paths", "retention-tags")]],
         ensure_ascii=True,
         separators=(",", ":"),
     )
@@ -1335,6 +1398,11 @@ class ServiceHandler(BaseHandler):
             return None
 
     def _maintenance_guard_matches(self, task, action, fingerprint):
+        try:
+            if action == "maintenance-preview":
+                _retention_group(task)
+        except ValueError:
+            return False
         return bool(
             task["repository"] and action in {"maintenance-check", "maintenance-preview"}
             and (action == "maintenance-check" or task["retention-policy"])
@@ -1909,14 +1977,17 @@ class ServiceHandler(BaseHandler):
             policy = _retention_args(task["retention-policy"])
             if not policy:
                 raise ValueError("Cannot apply retention without a retention policy")
+            group = _retention_group(task)
+            command = ["forget", *policy, "--dry-run"]
+            if group:
+                command.extend(["--json", "--group-by", "host,paths,tags", f"--host={group[0]}"])
             self._run_repository_operation(
-                task, action.replace("-", "_"),
-                ["forget", *policy, "--dry-run"],
+                task, action.replace("-", "_"), command, preview_group=group,
             )
         else:
             raise ValueError(f"unsupported maintenance action: {action}")
 
-    def _run_repository_operation(self, task, operation, command):
+    def _run_repository_operation(self, task, operation, command, *, preview_group=None):
         log_file = Path(
             PROG_HOME, "logs",
             f"{urllib.parse.quote(task.name, safe='')}-{operation}-{uuid.uuid4().hex}.txt",
@@ -1940,12 +2011,17 @@ class ServiceHandler(BaseHandler):
         result = "failed"
         exit_code = ""
         process = None
+        captured = None
         try:
             if self.cancel_event.is_set() or self._task_cancel_event.is_set():
                 result = "cancelled"
             else:
+                if preview_group:
+                    if not log_fd:
+                        raise OSError("A private log is required for a grouped preview")
+                    captured = tempfile.TemporaryFile(mode="w+t", encoding="utf-8", errors="replace")
                 process = task.run(
-                    command, stdout=log_fd if log_fd else subprocess.DEVNULL,
+                    command, stdout=captured or log_fd or subprocess.DEVNULL,
                     stderr=STDOUT, update_schedule=False,
                 )
                 self._set_active_process(process)
@@ -1957,14 +2033,22 @@ class ServiceHandler(BaseHandler):
                 result = "cancelled" if self._task_cancelled else (
                     "success" if exit_code == 0 else "failed"
                 )
-        except OSError:
+                if captured and result == "success":
+                    captured.seek(0)
+                    log_fd.write(_render_retention_group_preview(captured, preview_group))
+                elif captured and log_fd:
+                    log_fd.write("Restic preview did not complete successfully.\n")
+        except (OSError, ValueError, TypeError):
+            result = "failed"
             logging.exception("Could not run Restic %s for task %s", operation, task.name)
             if log_fd:
                 try:
-                    log_fd.write("Unable to start or monitor Restic unlock.\n")
+                    log_fd.write("Unable to start or interpret the Restic operation.\n")
                 except OSError:
                     pass
         finally:
+            if captured:
+                captured.close()
             process_running = process is not None and process.poll() is None
             if os.name == "posix" and isinstance(process, Popen):
                 process_running = _process_group_is_running(process.pid)

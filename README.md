@@ -281,9 +281,20 @@ example `retention-policy = --keep-daily 7 --keep-weekly 4 --keep-monthly 12`.
 Supported options are `--keep-last`, `--keep-hourly`, `--keep-daily`,
 `--keep-weekly`, `--keep-monthly`, and `--keep-yearly`, each with a positive
 integer. The policy is inherited like other profile settings. Without it,
-the preview is disabled. The preview includes all groups considered by Restic;
-it does not delete snapshots. The maintenance `forget --prune` action is
-temporarily disabled until explicit snapshot group restrictions are supported.
+the preview is disabled. Without a group configuration the preview includes
+all groups considered by Restic. To preview one exact group, configure all
+three settings, for example:
+
+```ini
+retention-host = backup-host
+retention-paths = "/data/projects" "/data/photos"
+retention-tags = personal daily
+```
+
+Paths and tags must match the complete sets recorded in the snapshot; an empty
+`retention-tags =` matches only snapshots without tags. The preview does not
+delete snapshots. The maintenance `forget --prune` action is temporarily
+disabled until group-restricted pruning is implemented.
 This does not prevent separately configured Restic commands from deleting data.
 The service validates the target and policy before queuing and before execution; if they
 change while queued, the service drops the request and logs a warning.
