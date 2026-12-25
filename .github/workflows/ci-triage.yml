@@ -37,6 +37,7 @@ jobs:
     needs: gather
     if: needs.gather.outputs.eligible == 'true'
     runs-on: ubuntu-latest
+    environment: ci-triage
     timeout-minutes: 5
     permissions:
       contents: read
@@ -56,7 +57,7 @@ jobs:
       - run: uv sync --locked --project .github/ci-triage
       - id: advise
         env:
-          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.CI_TRIAGE_OPENROUTER_KEY }}
           TRIAGE_METADATA: ${{ needs.gather.outputs.metadata }}
           LANGSMITH_TRACING: "false"
           LANGCHAIN_TRACING_V2: "false"
@@ -65,6 +66,7 @@ jobs:
   publish:
     needs: [gather, advise]
     runs-on: ubuntu-latest
+    environment: ci-triage
     timeout-minutes: 5
     permissions:
       contents: read
@@ -85,11 +87,13 @@ jobs:
     needs: gather
     if: needs.gather.outputs.eligible == 'true'
     runs-on: ubuntu-latest
+    environment: ci-triage
     timeout-minutes: 5
     permissions:
       contents: read
     outputs:
       patch-ready: ${{ steps.generate.outputs.patch_ready }}
+      patch-sha256: ${{ steps.generate.outputs.patch_sha256 }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -105,11 +109,16 @@ jobs:
       - id: generate
         env:
           GH_TOKEN: ${{ github.token }}
-          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.CI_TRIAGE_OPENROUTER_KEY }}
           PR_NUMBER: ${{ needs.gather.outputs.number }}
           PR_SHA: ${{ needs.gather.outputs.sha }}
           TRIAGE_METADATA: ${{ needs.gather.outputs.metadata }}
-        run: uv run --locked --project .github/ci-triage python -B .github/ci-triage/triage.py generate
+        run: |
+          set -eu
+          uv run --locked --project .github/ci-triage python -B .github/ci-triage/triage.py generate
+          if [ -f agent-patch.json ]; then
+            echo "patch_sha256=$(sha256sum agent-patch.json | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+          fi
       - if: steps.generate.outputs.patch_ready == 'true'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -119,7 +128,7 @@ jobs:
           retention-days: 1
 
   agent-test:
-    needs: agent-generate
+    needs: [gather, agent-generate]
     if: needs.agent-generate.outputs.patch-ready == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -130,6 +139,13 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
+          ref: ${{ github.sha }}
+          path: trusted
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ needs.gather.outputs.sha }}
+          path: source
           persist-credentials: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
@@ -142,18 +158,22 @@ jobs:
           version: "0.9.13"
           enable-cache: false
       - id: test
+        working-directory: source
+        env:
+          PATCH_SHA256: ${{ needs.agent-generate.outputs.patch-sha256 }}
         run: |
           set -eu
-          uv sync --locked --project .github/ci-triage
-          uv run --locked --project .github/ci-triage python -B .github/ci-triage/triage.py apply-patch
+          printf '%s  %s\n' "$PATCH_SHA256" "$GITHUB_WORKSPACE/agent-patch.json" | sha256sum -c -
+          PATCH_FILE="$GITHUB_WORKSPACE/agent-patch.json" python3 -I -B "$GITHUB_WORKSPACE/trusted/.github/ci-triage/triage.py" apply-patch
           uv sync --locked --python "3.12"
           uv run --locked --python "3.12" python -B -m unittest discover -s tests -q
           echo "patch_ready=true" >> "$GITHUB_OUTPUT"
 
   agent-publish:
-    needs: [gather, agent-test]
+    needs: [gather, agent-generate, agent-test]
     if: needs.agent-test.outputs.patch-ready == 'true'
     runs-on: ubuntu-latest
+    environment: ci-triage
     timeout-minutes: 5
     permissions:
       contents: write
@@ -161,7 +181,13 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
+          ref: ${{ github.sha }}
+          path: trusted
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
           ref: ${{ needs.gather.outputs.sha }}
+          path: source
           persist-credentials: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
@@ -169,31 +195,41 @@ jobs:
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: "3.12"
-      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
-        with:
-          version: "0.9.13"
-          enable-cache: false
-      - env:
-          GH_TOKEN: ${{ secrets.CI_TRIAGE_GITHUB_TOKEN }}
+      - id: prepare
+        env:
+          GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ needs.gather.outputs.number }}
           PR_SHA: ${{ needs.gather.outputs.sha }}
+          PATCH_SHA256: ${{ needs.agent-generate.outputs.patch-sha256 }}
+        working-directory: source
         run: |
           set -eu
-          uv sync --locked --project .github/ci-triage
-          uv run --locked --project .github/ci-triage python -B .github/ci-triage/triage.py apply-patch
+          python3 -I -B "$GITHUB_WORKSPACE/trusted/.github/ci-triage/triage.py" check-agent-pr > /dev/null
+          printf '%s  %s\n' "$PATCH_SHA256" "$GITHUB_WORKSPACE/agent-patch.json" | sha256sum -c -
+          PATCH_FILE="$GITHUB_WORKSPACE/agent-patch.json" python3 -I -B "$GITHUB_WORKSPACE/trusted/.github/ci-triage/triage.py" apply-patch
+          while IFS= read -r path; do
+            git add -- "$path"
+          done < <(python3 -I -B -c 'import json, sys; print("\n".join(p["path"] for p in json.load(open(sys.argv[1]))["files"]))' "$GITHUB_WORKSPACE/agent-patch.json")
+          git diff --cached --check
+          git diff --cached --quiet && exit 0
+          echo "has_changes=true" >> "$GITHUB_OUTPUT"
+      - if: steps.prepare.outputs.has_changes == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ needs.gather.outputs.number }}
+          PR_SHA: ${{ needs.gather.outputs.sha }}
+        working-directory: source
+        run: |
+          set -eu
           gh auth setup-git
           fix_branch="agent/fix-pr-${PR_NUMBER}-${PR_SHA:0:7}"
           git switch -c "$fix_branch"
-          while IFS= read -r path; do
-            git add -- "$path"
-          done < <(uv run --locked --project .github/ci-triage python -B -c 'import json; print("\n".join(p["path"] for p in json.load(open("agent-patch.json"))["files"]))')
-          git diff --cached --check
-          git diff --cached --quiet && exit 0
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git commit -m "Fix source issue reported by CI triage"
+          python3 -I -B "$GITHUB_WORKSPACE/trusted/.github/ci-triage/triage.py" check-agent-pr > /dev/null
           git push origin "HEAD:refs/heads/$fix_branch"
-          base_branch="$(gh pr view "$PR_NUMBER" --json headRefName --jq .headRefName)"
+          base_branch="$(python3 -I -B "$GITHUB_WORKSPACE/trusted/.github/ci-triage/triage.py" check-agent-pr)"
           if [ "$(gh pr list --base "$base_branch" --head "$fix_branch" --state all --json number --jq 'length')" = 0 ]; then
             gh pr create --draft --base "$base_branch" --head "$fix_branch" \
               --title "Automated CI triage source fix" \

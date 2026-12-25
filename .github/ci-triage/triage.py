@@ -198,7 +198,13 @@ def validate_source_patch(patch):
         if not isinstance(path, str) or not isinstance(content, str):
             raise ValueError("Invalid source patch values")
         posix = PurePosixPath(path)
-        if posix.is_absolute() or ".." in posix.parts or "\\" in path:
+        if (
+            posix.is_absolute()
+            or ".." in posix.parts
+            or "\\" in path
+            or posix.as_posix() != path
+            or any(ord(char) < 32 or ord(char) == 127 for char in path)
+        ):
             raise ValueError("Unsafe source patch path")
         if not path.endswith(".py") or not path.startswith(ALLOWED_PATCH_ROOTS):
             raise ValueError("Source patch path is outside the source-only allowlist")
@@ -216,12 +222,23 @@ def apply_source_patch(patch_path):
         patch = validate_source_patch(json.load(stream))
     root = Path.cwd().resolve()
     for item in patch["files"]:
-        destination = (root / item["path"]).resolve()
-        if root not in destination.parents:
-            raise ValueError("Source patch escaped repository")
+        destination = root
+        for part in PurePosixPath(item["path"]).parts:
+            destination = destination / part
+            if destination.is_symlink():
+                raise ValueError("Source patch cannot follow symbolic links")
         destination.parent.mkdir(parents=True, exist_ok=True)
         destination.write_text(item["content"], encoding="utf-8")
     return patch
+
+
+def check_agent_pr(event, number, sha):
+    if not isinstance(sha, str) or not SHA_PATTERN.fullmatch(sha):
+        raise ValueError("Invalid PR SHA")
+    pr = api(f"/repos/{event['repository']['full_name']}/pulls/{number}")
+    if sha != event["workflow_run"].get("head_sha") or not eligible(event, pr):
+        raise ValueError("PR changed or is no longer eligible")
+    return pr["head"]["ref"]
 
 
 def invoke_with_timeout(call, timeout_seconds):
@@ -440,6 +457,10 @@ def main():
     elif command == "apply-patch":
         patch = apply_source_patch(os.environ.get("PATCH_FILE", "agent-patch.json"))
         print("agent: applied source patch:", patch["summary"])
+    elif command == "check-agent-pr":
+        with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as stream:
+            event = json.load(stream)
+        print(check_agent_pr(event, int(os.environ["PR_NUMBER"]), os.environ["PR_SHA"]))
     elif command == "direct":
         if not os.environ.get("GH_TOKEN"):
             raise RuntimeError("CI_TRIAGE_GITHUB_TOKEN is not configured")
@@ -478,7 +499,11 @@ def main():
             write_outputs(eligible="true", number=result["number"], sha=result["sha"],
                           metadata=json.dumps(result["metadata"], separators=(",", ":")))
     elif command == "advise":
-        actions = advise(json.loads(os.environ["TRIAGE_METADATA"]))
+        try:
+            actions = advise(json.loads(os.environ["TRIAGE_METADATA"]))
+        except TimeoutError:
+            actions = ["inspect_logs", "environment"]
+            print("advise: OpenRouter timed out; using bounded fallback")
         write_outputs(actions=json.dumps(actions, separators=(",", ":")))
     elif command == "publish":
         with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as stream:
